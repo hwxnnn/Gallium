@@ -1,0 +1,24 @@
+# Build & Chromium checkout
+/build/
+.pc
+.gcs_entries
+
+# Generated resources & i18n scratch data
+/resources/generated/
+/core/resources/generated/
+/core/devutils/i18n-data/
+
+# Quilt backup files
+*.patch~
+
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+.coverage
+/venv/
+/.venv/
+
+# macOS & tooling metadata
+.DS_Store
+.tm_properties
+.direnv/

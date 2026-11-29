@@ -1,0 +1,131 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -290,6 +290,8 @@
+ #define IDC_SHOW_TTC_MENU 40306
+ 
+ #define IDC_GALLIUM_SERVICES_OPEN 40700
++#define IDC_TOGGLE_TAB_OVERVIEW 40701
++#define IDC_CUSTOMIZE_TOOLBAR 40702
+ 
+ // Spell-check
+ #define IDC_SPELLCHECK_SUGGESTION_0     41000
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -16225,6 +16225,15 @@ Please help our engineers fix this probl
+         <message name="IDS_BOOKMARK_BAR_ALWAYS_SHOW_MAC" desc="In Title Case: The Mac menu item for having bookmark bar always visible in the view menu.">
+           Always Show Bookmarks Bar
+         </message>
++        <message name="IDS_SHOW_SIDEBAR_MAC" desc="In Title Case: The Mac menu item for toggling the Safari sidebar in the view menu.">
++          Show Sidebar
++        </message>
++        <message name="IDS_SHOW_TAB_OVERVIEW_MAC" desc="In Title Case: The Mac menu item for showing Tab Overview in the view menu.">
++          Show Tab Overview
++        </message>
++        <message name="IDS_CUSTOMIZE_TOOLBAR_MAC" desc="In Title Case: The Mac menu item for customizing the toolbar in the view menu.">
++          Customize Toolbar...
++        </message>
+         <message name="IDS_STOP_MENU_MAC" desc="In Title Case: The Mac menu item stop in the view menu.">
+           Stop
+         </message>
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1350,6 +1350,20 @@ void BrowserCommandController::HandleCom
+       SidePanelUI::From(browser_)->Show(SidePanelEntryId::kBookmarks,
+                                         SidePanelOpenTrigger::kAppMenu);
+       break;
++    case IDC_TOGGLE_TAB_OVERVIEW:
++#if BUILDFLAG(IS_MAC)
++      if (auto* host = gallium::AppKitToolbarHost::From(browser_)) {
++        host->ToggleTabOverview();
++      }
++#endif
++      break;
++    case IDC_CUSTOMIZE_TOOLBAR:
++#if BUILDFLAG(IS_MAC)
++      if (auto* host = gallium::AppKitToolbarHost::From(browser_)) {
++        host->RunToolbarCustomizationPalette();
++      }
++#endif
++      break;
+     case IDC_SHOW_APP_MENU:
+       base::RecordAction(base::UserMetricsAction("Accel_Show_App_Menu"));
+       ShowAppMenu(browser_);
+@@ -2214,6 +2228,14 @@ void BrowserCommandController::InitComma
+   }
+ 
+   command_updater_->UpdateCommandEnabled(IDC_SHOW_BOOKMARK_SIDE_PANEL, true);
++#if BUILDFLAG(IS_MAC)
++  const bool is_normal_browser =
++      browser_->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL;
++  command_updater_->UpdateCommandEnabled(IDC_TOGGLE_TAB_OVERVIEW,
++                                         is_normal_browser);
++  command_updater_->UpdateCommandEnabled(IDC_CUSTOMIZE_TOOLBAR,
++                                         is_normal_browser);
++#endif
+ 
+   if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
+     // Reading list commands.
+--- a/chrome/browser/ui/cocoa/accelerators_cocoa.mm
++++ b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
+@@ -50,7 +50,12 @@ const struct AcceleratorMapping {
+     {IDC_RESTORE_TAB, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_T},
+     {IDC_CTRL_S_SHORTCUT, ui::EF_COMMAND_DOWN, ui::VKEY_S},
+     {IDC_TOGGLE_ZEN_MODE_TOP_CHROME_PIN,
+-     ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_L},
++     ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN,
++     ui::VKEY_L},
++    {IDC_SHOW_BOOKMARK_SIDE_PANEL, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
++     ui::VKEY_L},
++    {IDC_TOGGLE_TAB_OVERVIEW, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
++     ui::VKEY_OEM_5},
+     {IDC_SHOW_BOOKMARK_BAR, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
+      ui::VKEY_B},
+     {IDC_SHOW_BOOKMARK_MANAGER, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN,
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -298,6 +298,18 @@ NSMenuItem* BuildViewMenu(NSApplication*
+               Item(IDS_BOOKMARK_BAR_ALWAYS_SHOW_MAC)
+                   .command_id(IDC_SHOW_BOOKMARK_BAR)
+                   .remove_if(is_pwa),
++              Item(IDS_SHOW_SIDEBAR_MAC)
++                  .command_id(IDC_SHOW_BOOKMARK_SIDE_PANEL)
++                  .sf_symbol(@"sidebar.left")
++                  .remove_if(is_pwa),
++              Item(IDS_SHOW_TAB_OVERVIEW_MAC)
++                  .command_id(IDC_TOGGLE_TAB_OVERVIEW)
++                  .sf_symbol(@"square.grid.2x2")
++                  .remove_if(is_pwa),
++              Item(IDS_CUSTOMIZE_TOOLBAR_MAC)
++                  .command_id(IDC_CUSTOMIZE_TOOLBAR)
++                  .sf_symbol(@"slider.horizontal.3")
++                  .remove_if(is_pwa),
+               Item(IDS_CONTEXT_MENU_SHOW_FULL_URLS)
+                   .command_id(IDC_SHOW_FULL_URLS),
+               Item(IDS_CUSTOMIZE_TOUCH_BAR)
+--- a/chrome/browser/ui/browser_shortcuts/browser_shortcut_metadata.cc
++++ b/chrome/browser/ui/browser_shortcuts/browser_shortcut_metadata.cc
+@@ -295,6 +295,14 @@ std::optional<BrowserShortcutCommandLabe
+                                                     : IDS_DEV_TOOLS_ELEMENTS);
+     case IDC_VIEW_SOURCE:
+       return Label(IDS_VIEW_SOURCE);
++#if BUILDFLAG(IS_MAC)
++    case IDC_SHOW_BOOKMARK_SIDE_PANEL:
++      return Label(IDS_SHOW_SIDEBAR_MAC);
++    case IDC_TOGGLE_TAB_OVERVIEW:
++      return Label(IDS_SHOW_TAB_OVERVIEW_MAC);
++    case IDC_CUSTOMIZE_TOOLBAR:
++      return Label(IDS_CUSTOMIZE_TOOLBAR_MAC);
++#endif
+   }
+ 
+   DCHECK(false) << "Missing browser shortcut label for command id "
+@@ -343,6 +351,9 @@ std::vector<int> GetBrowserShortcutComma
+   commands.push_back(IDC_BROWSER_LAYOUT_COMPACT);
+   commands.push_back(IDC_BROWSER_LAYOUT_VERTICAL);
+   commands.push_back(IDC_OPTIONS);
++#if BUILDFLAG(IS_MAC)
++  commands.push_back(IDC_CUSTOMIZE_TOOLBAR);
++#endif
+   return commands;
+ }
+ 

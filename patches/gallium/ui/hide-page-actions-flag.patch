@@ -1,0 +1,57 @@
+--- a/chrome/browser/gallium_flag_choices.h
++++ b/chrome/browser/gallium_flag_choices.h
+@@ -44,6 +44,8 @@ constexpr const char kGalliumSplitClientH
+ 
+ constexpr const char kGalliumNativeFrameMaterialsCommandLine[] =
+     "gallium-native-frame-materials";
++constexpr const char kGalliumHidePageActionsCommandLine[] =
++    "gallium-hide-page-actions";
+ }  // namespace gallium
+ 
+ #endif /* CHROME_BROWSER_GALLIUM_FLAG_CHOICES_H_ */
+--- a/chrome/browser/gallium_flag_entries.h
++++ b/chrome/browser/gallium_flag_entries.h
+@@ -79,5 +79,10 @@
+      "Enables an option to apply native materials to the browser frame "
+      "surfaces. May cause UI clarity issues. Gallium flag.",
+      kOsMac, FEATURE_VALUE_TYPE(features::kGalliumNativeFrameMaterials)},
++    {gallium::kGalliumHidePageActionsCommandLine, "Hide all page actions",
++     "Hides all page actions at the end of address bar. This includes: "
++     "bookmark star, page zoom, PWA install/open, local file access, and more. "
++     "Important actions and indicators will be missing. Gallium flag.",
++     kOsDesktop, FEATURE_VALUE_TYPE(features::kGalliumHidePageActions)},
+     // platform
+ #endif  // CHROME_BROWSER_GALLIUM_FLAG_ENTRIES_H_
+--- a/chrome/browser/ui/ui_features.cc
++++ b/chrome/browser/ui/ui_features.cc
+@@ -28,6 +28,8 @@ BASE_FEATURE(kUseActionsForBrowserComman
+ 
+ BASE_FEATURE(kGalliumNativeFrameMaterials, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++BASE_FEATURE(kGalliumHidePageActions, base::FEATURE_DISABLED_BY_DEFAULT);
++
+ bool GalliumNativeFrameAvailable() {
+ #if BUILDFLAG(IS_MAC)
+   return base::FeatureList::IsEnabled(kGalliumNativeFrameMaterials);
+--- a/chrome/browser/ui/ui_features.h
++++ b/chrome/browser/ui/ui_features.h
+@@ -27,6 +27,8 @@ bool ShouldUseActionsForBrowserCommands(
+ BASE_DECLARE_FEATURE(kGalliumNativeFrameMaterials);
+ bool GalliumNativeFrameAvailable();
+ 
++BASE_DECLARE_FEATURE(kGalliumHidePageActions);
++
+ BASE_DECLARE_FEATURE(kAllowEyeDropperWGCScreenCapture);
+ 
+ BASE_DECLARE_FEATURE(kCtrlTabMru);
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -521,6 +521,8 @@ void LocationBarView::Init() {
+       AddChildView(std::make_unique<page_actions::PageActionContainerView>(
+           page_action_items, page_actions::PageActionPropertiesProvider(),
+           page_action_params));
++  page_action_container_->SetVisible(
++      !base::FeatureList::IsEnabled(features::kGalliumHidePageActions));
+   if (base::FeatureList::IsEnabled(
+           omnibox::kComposeboxPersistentAimButtonOmnibox)) {
+     if (auto* ai_mode_page_action_view =

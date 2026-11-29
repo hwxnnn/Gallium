@@ -1,0 +1,1637 @@
+--- a/chrome/browser/ui/cocoa/gallium/page_menu.h
++++ b/chrome/browser/ui/cocoa/gallium/page_menu.h
+@@ -17,6 +17,18 @@ NS_ASSUME_NONNULL_BEGIN
+                    symbolName:(NSString*)symbolName
+                       handler:(void (^)(void))handler;
+ 
+++ (instancetype)itemWithTitle:(NSString*)title
++                   symbolName:(NSString*)symbolName
++                    tintColor:(nullable NSColor*)tintColor
++                      handler:(void (^)(void))handler;
++
++// An inline Safari zoom stepper row (- | 100% | +). The blocks return the
++// updated zoom percentage so the menu updates live without closing.
+++ (instancetype)zoomItemWithPercent:(NSInteger)percent
++                          onZoomOut:(NSInteger (^)(void))onZoomOut
++                            onReset:(NSInteger (^)(void))onReset
++                           onZoomIn:(NSInteger (^)(void))onZoomIn;
++
+ // A row with a pop-up button at its end that picks one of choices, like the
+ // page zoom.
+ + (instancetype)itemWithTitle:(NSString*)title
+--- a/chrome/browser/ui/cocoa/gallium/page_menu.mm
++++ b/chrome/browser/ui/cocoa/gallium/page_menu.mm
+@@ -1,4 +1,4 @@
+-// Copyright 2026 The Helium Authors
++// Copyright 2026 The Gallium Authors
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+@@ -8,50 +8,108 @@
+ 
+ namespace {
+ 
+-// Metrics measured from Safari's page menu, in points.
+-constexpr CGFloat kMenuWidth = 264;
+-constexpr CGFloat kVerticalPadding = 13;
+-constexpr CGFloat kHorizontalInset = 16;
+-constexpr CGFloat kRowHeight = 24;
+-constexpr CGFloat kRowCornerRadius = 6;
+-constexpr CGFloat kIconCenterX = 28;
+-constexpr CGFloat kIconSize = 20;
+-constexpr CGFloat kTitleX = 44;
+-constexpr CGFloat kSymbolPointSize = 13;
+-constexpr CGFloat kFontSize = 13;
+-// Space above and below the separators between sections.
+-constexpr CGFloat kSeparatorSpacing = 10;
++constexpr CGFloat kMenuWidth = 268.0;
++constexpr CGFloat kVerticalPadding = 10.0;
++constexpr CGFloat kHorizontalInset = 14.0;
++constexpr CGFloat kRowHeight = 28.0;
++constexpr CGFloat kZoomRowHeight = 32.0;
++constexpr CGFloat kRowCornerRadius = 6.0;
++constexpr CGFloat kIconCenterX = 28.0;
++constexpr CGFloat kIconSize = 18.0;
++constexpr CGFloat kTitleX = 44.0;
++constexpr CGFloat kSymbolPointSize = 13.0;
++constexpr CGFloat kFontSize = 13.0;
++constexpr CGFloat kSeparatorSpacing = 6.0;
++
++NSButton* MakeStepperButton(NSString* symbolName,
++                            NSString* accessibilityLabel,
++                            id target,
++                            SEL action) {
++  NSImage* img = [NSImage imageWithSystemSymbolName:symbolName
++                           accessibilityDescription:accessibilityLabel];
++  NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration
++      configurationWithPointSize:11.5
++                          weight:NSFontWeightSemibold
++                           scale:NSImageSymbolScaleMedium];
++  NSButton* btn = [NSButton
++      buttonWithImage:[img imageWithSymbolConfiguration:cfg]
++               target:target
++               action:action];
++  btn.bordered = NO;
++  btn.focusRingType = NSFocusRingTypeNone;
++  btn.refusesFirstResponder = YES;
++  btn.contentTintColor = [NSColor labelColor];
++  return btn;
++}
+ 
+ }  // namespace
+ 
+ @interface GalliumPageMenuItem ()
+ @property(nonatomic, copy) NSString* title;
+ @property(nonatomic, copy) NSString* symbolName;
++@property(nonatomic, strong, nullable) NSColor* tintColor;
+ @property(nonatomic, copy, nullable) void (^handler)(void);
+ @property(nonatomic, copy, nullable) NSArray<NSString*>* choices;
+ @property(nonatomic) NSInteger selectedChoice;
+ @property(nonatomic, copy, nullable) void (^choiceHandler)(NSInteger);
++@property(nonatomic) BOOL isZoomRow;
++@property(nonatomic) NSInteger zoomPercent;
++@property(nonatomic, copy, nullable) NSInteger (^onZoomOut)(void);
++@property(nonatomic, copy, nullable) NSInteger (^onZoomReset)(void);
++@property(nonatomic, copy, nullable) NSInteger (^onZoomIn)(void);
+ @end
+ 
+ @implementation GalliumPageMenuItem
+ 
+ @synthesize title = _title;
+ @synthesize symbolName = _symbolName;
++@synthesize tintColor = _tintColor;
+ @synthesize handler = _handler;
+ @synthesize choices = _choices;
+ @synthesize selectedChoice = _selectedChoice;
+ @synthesize choiceHandler = _choiceHandler;
++@synthesize isZoomRow = _isZoomRow;
++@synthesize zoomPercent = _zoomPercent;
++@synthesize onZoomOut = _onZoomOut;
++@synthesize onZoomReset = _onZoomReset;
++@synthesize onZoomIn = _onZoomIn;
++
+++ (instancetype)itemWithTitle:(NSString*)title
++                   symbolName:(NSString*)symbolName
++                      handler:(void (^)(void))handler {
++  return [self itemWithTitle:title
++                  symbolName:symbolName
++                   tintColor:nil
++                     handler:handler];
++}
+ 
+ + (instancetype)itemWithTitle:(NSString*)title
+                    symbolName:(NSString*)symbolName
++                    tintColor:(nullable NSColor*)tintColor
+                       handler:(void (^)(void))handler {
+   GalliumPageMenuItem* const item = [[GalliumPageMenuItem alloc] init];
+   item.title = title;
+   item.symbolName = symbolName;
++  item.tintColor = tintColor;
+   item.handler = handler;
+   return item;
+ }
+ 
+++ (instancetype)zoomItemWithPercent:(NSInteger)percent
++                          onZoomOut:(NSInteger (^)(void))onZoomOut
++                            onReset:(NSInteger (^)(void))onReset
++                           onZoomIn:(NSInteger (^)(void))onZoomIn {
++  GalliumPageMenuItem* const item = [[GalliumPageMenuItem alloc] init];
++  item.title = @"Zoom";
++  item.symbolName = @"plus.magnifyingglass";
++  item.isZoomRow = YES;
++  item.zoomPercent = percent;
++  item.onZoomOut = onZoomOut;
++  item.onZoomReset = onReset;
++  item.onZoomIn = onZoomIn;
++  return item;
++}
++
+ + (instancetype)itemWithTitle:(NSString*)title
+                    symbolName:(NSString*)symbolName
+                       choices:(NSArray<NSString*>*)choices
+@@ -68,8 +126,6 @@ constexpr CGFloat kSeparatorSpacing = 10
+ 
+ @end
+ 
+-// A row of the menu, which highlights while the mouse is over it if clicking
+-// it does something.
+ @interface GalliumPageMenuRow : NSView
+ - (instancetype)initWithItem:(GalliumPageMenuItem*)item
+                       target:(id)target
+@@ -82,6 +138,7 @@ constexpr CGFloat kSeparatorSpacing = 10
+   id __weak _target;
+   SEL _action;
+   NSPopUpButton* _popUpButton;
++  NSButton* _zoomPercentButton;
+   NSTrackingArea* _trackingArea;
+   BOOL _highlighted;
+ }
+@@ -91,12 +148,18 @@ constexpr CGFloat kSeparatorSpacing = 10
+ - (instancetype)initWithItem:(GalliumPageMenuItem*)item
+                       target:(id)target
+                       action:(SEL)action {
+-  if ((self = [super initWithFrame:NSMakeRect(0, 0, kMenuWidth, kRowHeight)])) {
++  const CGFloat height = item.isZoomRow ? kZoomRowHeight : kRowHeight;
++  if ((self = [super initWithFrame:NSMakeRect(0, 0, kMenuWidth, height)])) {
+     _item = item;
+     _target = target;
+     _action = action;
+     self.wantsLayer = YES;
+ 
++    if (item.isZoomRow) {
++      [self buildZoomRowWithHeight:height];
++      return self;
++    }
++
+     NSImageSymbolConfiguration* const configuration =
+         [NSImageSymbolConfiguration
+             configurationWithPointSize:kSymbolPointSize
+@@ -104,13 +167,13 @@ constexpr CGFloat kSeparatorSpacing = 10
+                                  scale:NSImageSymbolScaleMedium];
+     NSImageView* const icon = [[NSImageView alloc]
+         initWithFrame:NSMakeRect(kIconCenterX - kIconSize / 2,
+-                                 (kRowHeight - kIconSize) / 2, kIconSize,
++                                 (height - kIconSize) / 2, kIconSize,
+                                  kIconSize)];
+     icon.image = [[NSImage imageWithSystemSymbolName:item.symbolName
+                             accessibilityDescription:nil]
+         imageWithSymbolConfiguration:configuration];
+     icon.imageScaling = NSImageScaleNone;
+-    icon.contentTintColor = NSColor.labelColor;
++    icon.contentTintColor = item.tintColor ?: NSColor.labelColor;
+     [self addSubview:icon];
+ 
+     NSTextField* const title = [NSTextField labelWithString:item.title];
+@@ -124,6 +187,8 @@ constexpr CGFloat kSeparatorSpacing = 10
+       _popUpButton = [[NSPopUpButton alloc] initWithFrame:NSZeroRect
+                                                 pullsDown:NO];
+       _popUpButton.bordered = NO;
++      _popUpButton.focusRingType = NSFocusRingTypeNone;
++      _popUpButton.refusesFirstResponder = YES;
+       _popUpButton.font = [NSFont systemFontOfSize:kFontSize];
+       [_popUpButton addItemsWithTitles:item.choices];
+       [_popUpButton selectItemAtIndex:item.selectedChoice];
+@@ -133,18 +198,88 @@ constexpr CGFloat kSeparatorSpacing = 10
+       const NSSize size = _popUpButton.intrinsicContentSize;
+       _popUpButton.frame =
+           NSMakeRect(kMenuWidth - kHorizontalInset - size.width,
+-                     std::round((kRowHeight - size.height) / 2), size.width,
++                     std::round((height - size.height) / 2), size.width,
+                      size.height);
+       [self addSubview:_popUpButton];
+       title_max_x = NSMinX(_popUpButton.frame);
+     }
+     const CGFloat title_height = std::ceil(title.intrinsicContentSize.height);
+-    title.frame = NSMakeRect(kTitleX, std::round((kRowHeight - title_height) / 2),
++    title.frame = NSMakeRect(kTitleX, std::round((height - title_height) / 2),
+                              title_max_x - kTitleX, title_height);
+   }
+   return self;
+ }
+ 
++- (void)buildZoomRowWithHeight:(CGFloat)height {
++  const CGFloat pillX = kHorizontalInset;
++  const CGFloat pillW = kMenuWidth - 2.0 * kHorizontalInset;
++  const CGFloat pillH = 26.0;
++  NSView* pill = [[NSView alloc]
++      initWithFrame:NSMakeRect(pillX, std::round((height - pillH) / 2.0),
++                               pillW, pillH)];
++  pill.wantsLayer = YES;
++  pill.layer.cornerRadius = pillH / 2.0;
++  pill.layer.backgroundColor =
++      [[NSColor labelColor] colorWithAlphaComponent:0.06].CGColor;
++  [self addSubview:pill];
++
++  const CGFloat thirdW = std::floor(pillW / 3.0);
++  NSButton* minusBtn = MakeStepperButton(@"minus", @"Zoom Out", self,
++                                         @selector(zoomOutPressed:));
++  minusBtn.frame = NSMakeRect(0, 0, thirdW, pillH);
++  [pill addSubview:minusBtn];
++
++  NSBox* div1 = [[NSBox alloc]
++      initWithFrame:NSMakeRect(thirdW, 5.0, 1.0, pillH - 10.0)];
++  div1.boxType = NSBoxSeparator;
++  [pill addSubview:div1];
++
++  _zoomPercentButton =
++      [NSButton buttonWithTitle:[NSString stringWithFormat:@"%ld%%",
++                                                           (long)_item.zoomPercent]
++                         target:self
++                         action:@selector(zoomResetPressed:)];
++  _zoomPercentButton.bordered = NO;
++  _zoomPercentButton.focusRingType = NSFocusRingTypeNone;
++  _zoomPercentButton.refusesFirstResponder = YES;
++  _zoomPercentButton.font = [NSFont monospacedDigitSystemFontOfSize:12.5
++                                                             weight:NSFontWeightMedium];
++  _zoomPercentButton.contentTintColor = [NSColor labelColor];
++  _zoomPercentButton.frame = NSMakeRect(thirdW, 0, thirdW, pillH);
++  [pill addSubview:_zoomPercentButton];
++
++  NSBox* div2 = [[NSBox alloc]
++      initWithFrame:NSMakeRect(thirdW * 2.0, 5.0, 1.0, pillH - 10.0)];
++  div2.boxType = NSBoxSeparator;
++  [pill addSubview:div2];
++
++  NSButton* plusBtn = MakeStepperButton(@"plus", @"Zoom In", self,
++                                        @selector(zoomInPressed:));
++  plusBtn.frame = NSMakeRect(thirdW * 2.0, 0, pillW - thirdW * 2.0, pillH);
++  [pill addSubview:plusBtn];
++}
++
++- (void)zoomOutPressed:(id)sender {
++  if (_item.onZoomOut) {
++    NSInteger pct = _item.onZoomOut();
++    _zoomPercentButton.title = [NSString stringWithFormat:@"%ld%%", (long)pct];
++  }
++}
++
++- (void)zoomResetPressed:(id)sender {
++  if (_item.onZoomReset) {
++    NSInteger pct = _item.onZoomReset();
++    _zoomPercentButton.title = [NSString stringWithFormat:@"%ld%%", (long)pct];
++  }
++}
++
++- (void)zoomInPressed:(id)sender {
++  if (_item.onZoomIn) {
++    NSInteger pct = _item.onZoomIn();
++    _zoomPercentButton.title = [NSString stringWithFormat:@"%ld%%", (long)pct];
++  }
++}
++
+ - (BOOL)isFlipped {
+   return YES;
+ }
+@@ -164,7 +299,7 @@ constexpr CGFloat kSeparatorSpacing = 10
+ }
+ 
+ - (void)setHighlighted:(BOOL)highlighted {
+-  _highlighted = highlighted && !_item.choices;
++  _highlighted = highlighted && !_item.choices && !_item.isZoomRow;
+   self.needsDisplay = YES;
+ }
+ 
+@@ -184,7 +319,7 @@ constexpr CGFloat kSeparatorSpacing = 10
+ 
+ - (void)mouseUp:(NSEvent*)event {
+   const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+-  if (!_item.choices && NSPointInRect(point, self.bounds)) {
++  if (!_item.choices && !_item.isZoomRow && NSPointInRect(point, self.bounds)) {
+     [NSApp sendAction:_action to:_target from:self];
+   }
+ }
+@@ -208,7 +343,7 @@ constexpr CGFloat kSeparatorSpacing = 10
+ }
+ 
+ - (BOOL)isAccessibilityElement {
+-  return !_item.choices;
++  return !_item.choices && !_item.isZoomRow;
+ }
+ 
+ - (NSAccessibilityRole)accessibilityRole {
+@@ -226,7 +361,6 @@ constexpr CGFloat kSeparatorSpacing = 10
+ 
+ @end
+ 
+-// The menu's content, laid out from the top.
+ @interface GalliumPageMenuContentView : NSView
+ @end
+ 
+@@ -275,7 +409,7 @@ constexpr CGFloat kSeparatorSpacing = 10
+                                             action:@selector(rowClicked:)];
+       row.frameOrigin = NSMakePoint(0, y);
+       [view addSubview:row];
+-      y += kRowHeight;
++      y += item.isZoomRow ? kZoomRowHeight : kRowHeight;
+     }
+   }
+   view.frameSize = NSMakeSize(kMenuWidth, y + kVerticalPadding);
+--- a/chrome/browser/ui/cocoa/gallium/unified_field.h
++++ b/chrome/browser/ui/cocoa/gallium/unified_field.h
+@@ -43,6 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
+ - (void)unifiedFieldReloadPressed:(GalliumUnifiedFieldView*)field;
+ - (void)unifiedFieldClosePressed:(GalliumUnifiedFieldView*)field;
+ 
++@optional
++- (void)unifiedFieldIconPressed:(GalliumUnifiedFieldView*)field;
++
+ @end
+ 
+ // The address field that Safari shows in the active tab of its compact tab
+@@ -75,6 +78,13 @@ NS_ASSUME_NONNULL_BEGIN
+ // Whether the tab can be closed from the field.
+ @property(nonatomic) BOOL showsCloseButton;
+ 
++// Security warning badge ("Not Secure"), zoom pill ("125%"), media capture
++// dot, and leading omnibox keyword badge ("Search YouTube").
++@property(nonatomic) BOOL notSecure;
++@property(nonatomic, copy, nullable) NSString* zoomBadgeText;
++@property(nonatomic) BOOL capturingMedia;
++@property(nonatomic, copy, nullable) NSString* keywordTitle;
++
+ // The color of the toolbar, which the focus ring and the buttons adapt to.
+ @property(nonatomic, copy) NSColor* toolbarColor;
+ 
+--- a/chrome/browser/ui/cocoa/gallium/unified_field.mm
++++ b/chrome/browser/ui/cocoa/gallium/unified_field.mm
+@@ -227,6 +227,12 @@ NSButton* MakeFieldButton(NSImage* image
+   NSButton* _pageMenuButton;
+   NSButton* _reloadButton;
+   NSButton* _closeButton;
++  NSButton* _clearButton;
++  NSButton* _notSecureButton;
++  NSButton* _zoomButton;
++  NSButton* _capturingMediaButton;
++  NSView* _keywordPillView;
++  NSTextField* _keywordLabel;
+   CALayer* _progressLayer;
+   NSTrackingArea* _trackingArea;
+   BOOL _mouseInside;
+@@ -245,6 +251,10 @@ NSButton* MakeFieldButton(NSImage* image
+ @synthesize loadProgress = _loadProgress;
+ @synthesize loading = _loading;
+ @synthesize showsCloseButton = _showsCloseButton;
++@synthesize notSecure = _notSecure;
++@synthesize zoomBadgeText = _zoomBadgeText;
++@synthesize capturingMedia = _capturingMedia;
++@synthesize keywordTitle = _keywordTitle;
+ @synthesize toolbarColor = _toolbarColor;
+ @synthesize pageMenuButton = _pageMenuButton;
+ 
+@@ -322,6 +332,67 @@ NSButton* MakeFieldButton(NSImage* image
+     _closeButton.action = @selector(closePressed:);
+     [self addSubview:_closeButton];
+ 
++    _clearButton = MakeFieldButton(
++        SymbolImage(@"xmark.circle.fill", 12, NSFontWeightRegular),
++        @"Clear search text");
++    _clearButton.contentTintColor = NSColor.tertiaryLabelColor;
++    _clearButton.target = self;
++    _clearButton.action = @selector(clearPressed:);
++    _clearButton.hidden = YES;
++    [self addSubview:_clearButton];
++
++    _notSecureButton = [NSButton buttonWithTitle:@"Not Secure"
++                                          target:self
++                                          action:@selector(iconPressed:)];
++    _notSecureButton.bordered = NO;
++    _notSecureButton.focusRingType = NSFocusRingTypeNone;
++    _notSecureButton.refusesFirstResponder = YES;
++    _notSecureButton.image =
++        SymbolImage(@"exclamationmark.triangle.fill", 10, NSFontWeightMedium);
++    _notSecureButton.imagePosition = NSImageLeading;
++    _notSecureButton.imageHugsTitle = YES;
++    _notSecureButton.font =
++        [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
++    _notSecureButton.contentTintColor = NSColor.secondaryLabelColor;
++    _notSecureButton.hidden = YES;
++    [self addSubview:_notSecureButton];
++
++    _zoomButton = [NSButton buttonWithTitle:@""
++                                     target:self
++                                     action:@selector(zoomBadgePressed:)];
++    _zoomButton.bordered = NO;
++    _zoomButton.focusRingType = NSFocusRingTypeNone;
++    _zoomButton.refusesFirstResponder = YES;
++    _zoomButton.wantsLayer = YES;
++    _zoomButton.layer.cornerRadius = 9.0;
++    _zoomButton.layer.backgroundColor =
++        [[NSColor labelColor] colorWithAlphaComponent:0.07].CGColor;
++    _zoomButton.font =
++        [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
++    _zoomButton.contentTintColor = NSColor.secondaryLabelColor;
++    _zoomButton.hidden = YES;
++    [self addSubview:_zoomButton];
++
++    _capturingMediaButton = MakeFieldButton(
++        SymbolImage(@"video.fill", 11, NSFontWeightMedium),
++        @"Camera or Microphone active");
++    _capturingMediaButton.contentTintColor = NSColor.systemRedColor;
++    _capturingMediaButton.target = self;
++    _capturingMediaButton.action = @selector(iconPressed:);
++    _capturingMediaButton.hidden = YES;
++    [self addSubview:_capturingMediaButton];
++
++    _keywordPillView = [[NSView alloc] initWithFrame:NSZeroRect];
++    _keywordPillView.wantsLayer = YES;
++    _keywordPillView.layer.cornerRadius = 6.0;
++    _keywordPillView.hidden = YES;
++    _keywordLabel = [NSTextField labelWithString:@""];
++    _keywordLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
++    _keywordLabel.textColor = NSColor.whiteColor;
++    _keywordLabel.lineBreakMode = NSLineBreakByTruncatingTail;
++    [_keywordPillView addSubview:_keywordLabel];
++    [self addSubview:_keywordPillView];
++
+     _progressLayer = [CALayer layer];
+     _progressLayer.hidden = YES;
+     _progressLayer.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null};
+@@ -397,6 +468,32 @@ NSButton* MakeFieldButton(NSImage* image
+   [self updateButtons];
+ }
+ 
++- (void)setNotSecure:(BOOL)notSecure {
++  _notSecure = notSecure;
++  [self updateButtons];
++  self.needsLayout = YES;
++}
++
++- (void)setZoomBadgeText:(NSString*)zoomBadgeText {
++  _zoomBadgeText = [zoomBadgeText copy];
++  _zoomButton.title = _zoomBadgeText ?: @"";
++  [self updateButtons];
++  self.needsLayout = YES;
++}
++
++- (void)setCapturingMedia:(BOOL)capturingMedia {
++  _capturingMedia = capturingMedia;
++  [self updateButtons];
++  self.needsLayout = YES;
++}
++
++- (void)setKeywordTitle:(NSString*)keywordTitle {
++  _keywordTitle = [keywordTitle copy];
++  _keywordLabel.stringValue = _keywordTitle ?: @"";
++  [self updateButtons];
++  self.needsLayout = YES;
++}
++
+ - (void)setToolbarColor:(NSColor*)toolbarColor {
+   _toolbarColor = [toolbarColor copy];
+   [self updateAppearance];
+@@ -410,6 +507,10 @@ NSButton* MakeFieldButton(NSImage* image
+ - (void)updateAppearance {
+   [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+     self->_progressLayer.backgroundColor = NSColor.controlAccentColor.CGColor;
++    self->_keywordPillView.layer.backgroundColor =
++        NSColor.controlAccentColor.CGColor;
++    self->_zoomButton.layer.backgroundColor =
++        [[NSColor labelColor] colorWithAlphaComponent:0.07].CGColor;
+   }];
+ }
+ 
+@@ -441,6 +542,16 @@ NSButton* MakeFieldButton(NSImage* image
+ - (void)updateButtons {
+   _closeButton.hidden = !_showsCloseButton || !_mouseInside || _editing;
+   _reloadButton.hidden = !_mouseInside || _editing;
++  _pageMenuButton.hidden = _editing;
++  const NSUInteger editLen =
++      _editing ? (_fieldEditor ? _fieldEditor.string.length
++                               : _textField.stringValue.length)
++               : 0;
++  _clearButton.hidden = !_editing || editLen == 0;
++  _notSecureButton.hidden = _editing || !_notSecure;
++  _zoomButton.hidden = _editing || _zoomBadgeText.length == 0;
++  _capturingMediaButton.hidden = _editing || !_capturingMedia;
++  _keywordPillView.hidden = !_editing || _keywordTitle.length == 0;
+ }
+ 
+ #pragma mark - Editing
+@@ -485,6 +596,7 @@ NSButton* MakeFieldButton(NSImage* image
+   }
+   _settingText = NO;
+   [self updateIcon];
++  [self updateButtons];
+ }
+ 
+ - (NSString*)editingText {
+@@ -550,6 +662,7 @@ NSButton* MakeFieldButton(NSImage* image
+     return;
+   }
+   [self updateIcon];
++  [self updateButtons];
+   [_delegate unifiedFieldDidChangeText:self];
+ }
+ 
+@@ -587,6 +700,31 @@ NSButton* MakeFieldButton(NSImage* image
+   [_delegate unifiedFieldClosePressed:self];
+ }
+ 
++- (void)clearPressed:(NSButton*)sender {
++  if (!_editing) {
++    return;
++  }
++  [_delegate unifiedFieldWillChangeText:self];
++  if (_fieldEditor) {
++    _fieldEditor.string = @"";
++  }
++  _textField.stringValue = @"";
++  [self updateIcon];
++  [self updateButtons];
++  self.needsLayout = YES;
++  [_delegate unifiedFieldDidChangeText:self];
++}
++
++- (void)iconPressed:(NSButton*)sender {
++  if ([_delegate respondsToSelector:@selector(unifiedFieldIconPressed:)]) {
++    [_delegate unifiedFieldIconPressed:self];
++  }
++}
++
++- (void)zoomBadgePressed:(NSButton*)sender {
++  [_delegate unifiedFieldPageMenuPressed:self fromButton:sender];
++}
++
+ #pragma mark - Mouse
+ 
+ - (void)updateTrackingAreas {
+@@ -654,6 +792,7 @@ NSButton* MakeFieldButton(NSImage* image
+   };
+   _pageMenuButton.frame = button_frame(width - kPageMenuButtonCenterInset);
+   _reloadButton.frame = button_frame(width - kReloadButtonCenterInset);
++  _clearButton.frame = button_frame(width - kPageMenuButtonCenterInset);
+   _closeButton.frame = button_frame(kCloseButtonCenterInset);
+ 
+   const CGFloat text_height = std::ceil(_textField.intrinsicContentSize.height);
+@@ -662,8 +801,20 @@ NSButton* MakeFieldButton(NSImage* image
+   if (_editing) {
+     const CGFloat icon_x = kEditingIconInset;
+     _iconView.frame = NSMakeRect(icon_x, icon_y, kIconSize, kIconSize);
+-    const CGFloat text_x = icon_x + kIconSize + kIconTextSpacing;
+-    const CGFloat text_max_x = width - kPageMenuButtonCenterInset - kButtonSize / 2;
++    CGFloat text_x = icon_x + kIconSize + kIconTextSpacing;
++    if (!_keywordPillView.hidden) {
++      const CGFloat pill_w =
++          std::min<CGFloat>(180.0, std::ceil(_keywordLabel.intrinsicContentSize.width) + 16.0);
++      const CGFloat pill_h = 20.0;
++      _keywordPillView.frame =
++          NSMakeRect(text_x, std::round((height - pill_h) / 2), pill_w, pill_h);
++      const CGFloat lh = std::ceil(_keywordLabel.intrinsicContentSize.height);
++      _keywordLabel.frame =
++          NSMakeRect(6.0, std::round((pill_h - lh) / 2), pill_w - 12.0, lh);
++      text_x += pill_w + 6.0;
++    }
++    const CGFloat trailing_clear = _clearButton.hidden ? 10.0 : 30.0;
++    const CGFloat text_max_x = std::max(text_x, width - trailing_clear);
+     _textField.frame = NSMakeRect(text_x, text_y,
+                                   std::max<CGFloat>(0, text_max_x - text_x),
+                                   text_height);
+@@ -680,13 +831,42 @@ NSButton* MakeFieldButton(NSImage* image
+                      std::max<CGFloat>(0, text_max_x - suggestion_x), text_height);
+     }
+   } else {
++    // Layout inline status badges right-to-left before Reload / PageMenu.
++    CGFloat trailing_edge =
++        _mouseInside ? NSMinX(_reloadButton.frame) - 2.0
++                     : NSMinX(_pageMenuButton.frame) - 2.0;
++    if (!_capturingMediaButton.hidden) {
++      trailing_edge -= 20.0;
++      _capturingMediaButton.frame =
++          NSMakeRect(trailing_edge, std::round((height - 18.0) / 2.0), 18.0, 18.0);
++      trailing_edge -= 4.0;
++    }
++    if (!_zoomButton.hidden) {
++      const CGFloat zw =
++          std::min<CGFloat>(52.0, std::ceil(_zoomButton.intrinsicContentSize.width) + 10.0);
++      trailing_edge -= zw;
++      _zoomButton.frame =
++          NSMakeRect(trailing_edge, std::round((height - 18.0) / 2.0), zw, 18.0);
++      trailing_edge -= 4.0;
++    }
++    if (!_notSecureButton.hidden) {
++      const CGFloat nw =
++          width >= 260.0 ? std::ceil(_notSecureButton.intrinsicContentSize.width) + 4.0
++                         : 18.0;
++      trailing_edge -= nw;
++      _notSecureButton.frame =
++          NSMakeRect(trailing_edge, std::round((height - 18.0) / 2.0), nw, 18.0);
++      trailing_edge -= 4.0;
++    }
++
+     // The icon and the address are centered as a group between the buttons.
+     _textField.alignment = NSTextAlignmentNatural;
+-    const CGFloat buttons_inset =
++    const CGFloat leading_inset =
+         _mouseInside ? kButtonsInset : kIdleButtonsInset;
+-    const CGFloat available = std::max<CGFloat>(0, width - 2 * buttons_inset);
+-    // The cell measures only its padding when the field is empty, so the
+-    // placeholder it shows instead is measured separately.
++    const CGFloat trailing_inset =
++        std::max<CGFloat>(leading_inset, width - trailing_edge + 2.0);
++    const CGFloat available =
++        std::max<CGFloat>(0, width - leading_inset - trailing_inset);
+     CGFloat content_width = _textField.cell.cellSize.width;
+     if (_textField.stringValue.length == 0) {
+       content_width +=
+@@ -699,7 +879,7 @@ NSButton* MakeFieldButton(NSImage* image
+                           std::max<CGFloat>(0, available - kIconSize -
+                                                    kIconTextSpacing));
+     const CGFloat group_width = kIconSize + kIconTextSpacing + text_width;
+-    const CGFloat x = std::round(buttons_inset + (available - group_width) / 2);
++    const CGFloat x = std::round(leading_inset + (available - group_width) / 2);
+     _iconView.frame = NSMakeRect(x, icon_y, kIconSize, kIconSize);
+     _textField.frame = NSMakeRect(x + kIconSize + kIconTextSpacing, text_y,
+                                   text_width, text_height);
+--- a/chrome/browser/ui/views/bubble_anchor_util_views.cc
++++ b/chrome/browser/ui/views/bubble_anchor_util_views.cc
+@@ -39,7 +39,7 @@ AnchorConfiguration GetPageInfoAnchorCon
+   auto* location_bar_view =
+       browser_view ? browser_view->GetLocationBarView() : nullptr;
+ 
+-  if (location_bar_view) {
++  if (location_bar_view && location_bar_view->IsDrawn()) {
+     auto* permission_dashboard_view =
+         location_bar_view->permission_dashboard_view();
+ 
+@@ -57,10 +57,13 @@ AnchorConfiguration GetPageInfoAnchorCon
+               views::BubbleBorder::TOP_LEFT};
+     }
+   } else {
+-    auto chip_anchor =
+-        BrowserWindow::FromBrowser(browser)->GetLocationBar()->GetChipAnchor();
+-    if (anchor == Anchor::kLocationBar && chip_anchor) {
+-      return *chip_anchor;
++    LocationBar* location_bar =
++        browser_view ? browser_view->GetLocationBar()
++                     : BrowserWindow::FromBrowser(browser)->GetLocationBar();
++    if (anchor == Anchor::kLocationBar && location_bar) {
++      if (auto chip_anchor = location_bar->GetChipAnchor()) {
++        return *chip_anchor;
++      }
+     }
+   }
+ 
+@@ -191,6 +194,12 @@ gfx::Rect GetPageInfoAnchorRect(BrowserW
+         base::NotFatalUntil::M162);
+ 
+   BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (LocationBar* location_bar =
++          browser_view ? browser_view->GetLocationBar() : nullptr;
++      location_bar && location_bar->IsDrawn() &&
++      !location_bar->BoundsInScreen().IsEmpty()) {
++    return location_bar->BoundsInScreen();
++  }
+   // Get position in view (taking RTL UI into account).
+   int x_within_browser_view = browser_view->GetMirroredXInView(
+       bubble_anchor_util::kNoToolbarLeftOffset);
+--- a/chrome/browser/ui/views/gallium/BUILD.gn
++++ b/chrome/browser/ui/views/gallium/BUILD.gn
+@@ -145,8 +145,10 @@ if (is_mac) {
+     ]
+     deps = [
+       "//chrome/app:command_ids",
++      "//chrome/browser/bookmarks",
+       "//chrome/browser/download/bubble",
+       "//chrome/browser/extensions",
++      "//chrome/browser/media/webrtc:media_stream_ui",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/ui:browser_command_controller",
+       "//chrome/browser/ui:browser_commands",
+@@ -166,6 +168,7 @@ if (is_mac) {
+       "//chrome/browser/ui/views/omnibox",
+       "//chrome/browser/ui/views/toolbar",
+       "//chrome/common:constants",
++      "//components/bookmarks/browser",
+       "//components/download/public/common:public",
+       "//components/omnibox/browser",
+       "//components/prefs",
+--- a/chrome/browser/ui/views/gallium/appkit_location_bar_mac.mm
++++ b/chrome/browser/ui/views/gallium/appkit_location_bar_mac.mm
+@@ -14,8 +14,12 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/time/time.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "content/public/browser/page_navigator.h"
++#include "ui/base/page_transition_types.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/omnibox/chrome_omnibox_client.h"
+ #include "chrome/browser/ui/omnibox/omnibox_controller.h"
+@@ -157,6 +161,12 @@ WindowOpenDisposition GetCurrentDisposit
+   [_buttonDelegate unifiedFieldClosePressed:field];
+ }
+ 
++- (void)unifiedFieldIconPressed:(GalliumUnifiedFieldView*)field {
++  if ([_buttonDelegate respondsToSelector:@selector(unifiedFieldIconPressed:)]) {
++    [_buttonDelegate unifiedFieldIconPressed:field];
++  }
++}
++
+ @end
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+@@ -254,6 +264,7 @@ void AppKitOmniboxView::OnFieldBeginEdit
+ }
+ 
+ void AppKitOmniboxView::OnFieldEndEditing() {
++  field_.keywordTitle = nil;
+   if (!has_focus_) {
+     return;
+   }
+@@ -429,6 +440,17 @@ void AppKitOmniboxView::Update() {
+     EmphasizeURLComponents();
+     PushTextToField();
+   }
++  const std::u16string& kw = controller()->edit_model()->keyword();
++  if (IsEditing() && !kw.empty() &&
++      !controller()->edit_model()->is_keyword_hint()) {
++    const TemplateURLService* tus =
++        controller()->client()->GetTemplateURLService();
++    const TemplateURL* turl = tus ? tus->GetTemplateURLForKeyword(kw) : nullptr;
++    NSString* name = base::SysUTF16ToNSString(turl ? turl->short_name() : kw);
++    field_.keywordTitle = [NSString stringWithFormat:@"Search %@", name];
++  } else {
++    field_.keywordTitle = nil;
++  }
+   location_bar_->UpdateFieldDisplay();
+ }
+ 
+@@ -586,6 +608,17 @@ bool AppKitOmniboxView::OnAfterPossibleC
+   } else if (state_changes.selection_differs) {
+     EmphasizeURLComponents();
+   }
++  const std::u16string& kw = controller()->edit_model()->keyword();
++  if (IsEditing() && !kw.empty() &&
++      !controller()->edit_model()->is_keyword_hint()) {
++    const TemplateURLService* tus =
++        controller()->client()->GetTemplateURLService();
++    const TemplateURL* turl = tus ? tus->GetTemplateURLForKeyword(kw) : nullptr;
++    NSString* name = base::SysUTF16ToNSString(turl ? turl->short_name() : kw);
++    field_.keywordTitle = [NSString stringWithFormat:@"Search %@", name];
++  } else {
++    field_.keywordTitle = nil;
++  }
+   state_before_change_ = new_state;
+   return something_changed;
+ }
+@@ -664,6 +697,8 @@ constexpr CGFloat kSuggestionSubtitleFon
+ constexpr CGFloat kSuggestionHeaderHeight = 36;
+ constexpr CGFloat kSuggestionHeaderTextCenter = 22;
+ constexpr CGFloat kSuggestionHeaderTextInset = 10;
++constexpr CGFloat kSuggestionMaxPanelHeight = 480;
++constexpr CGFloat kFavoriteGridRowHeight = 76;
+ 
+ // Safari draws the secondary line of the selected suggestion by adding white
+ // to the accent color, which keeps it tinted.
+@@ -734,12 +769,16 @@ NSView* MakeSuggestionHeader(NSString* t
+ @interface GalliumSuggestionRow : NSView
+ @property(nonatomic, readonly) NSInteger index;
+ @property(nonatomic) BOOL selected;
++@property(nonatomic) BOOL isFavicon;
++@property(nonatomic) BOOL isTabMatch;
+ @property(nonatomic, copy) void (^onAccept)(NSInteger index);
+ - (instancetype)initWithIndex:(NSInteger)index
+                         image:(NSImage*)image
+                         title:(NSString*)title
+                 primaryLength:(NSUInteger)primaryLength
+-                     subtitle:(NSString*)subtitle;
++                     subtitle:(NSString*)subtitle
++                    isFavicon:(BOOL)isFavicon
++                   isTabMatch:(BOOL)isTabMatch;
+ @end
+ 
+ @implementation GalliumSuggestionRow {
+@@ -747,24 +786,33 @@ NSView* MakeSuggestionHeader(NSString* t
+   NSImageView* __strong _imageView;
+   NSTextField* __strong _titleLabel;
+   NSTextField* __strong _subtitleLabel;
++  NSTextField* __strong _tabBadgeLabel;
+   NSString* __strong _title;
+   NSUInteger _primaryLength;
++  NSTrackingArea* __strong _trackingArea;
++  BOOL _hovered;
+ }
+ 
+ @synthesize index = _index;
+ @synthesize selected = _selected;
++@synthesize isFavicon = _isFavicon;
++@synthesize isTabMatch = _isTabMatch;
+ @synthesize onAccept = _onAccept;
+ 
+ - (instancetype)initWithIndex:(NSInteger)index
+                         image:(NSImage*)image
+                         title:(NSString*)title
+                 primaryLength:(NSUInteger)primaryLength
+-                     subtitle:(NSString*)subtitle {
++                     subtitle:(NSString*)subtitle
++                    isFavicon:(BOOL)isFavicon
++                   isTabMatch:(BOOL)isTabMatch {
+   self = [super initWithFrame:NSZeroRect];
+   if (self) {
+     _index = index;
+     _title = [title copy];
+     _primaryLength = std::min(primaryLength, title.length);
++    _isFavicon = isFavicon;
++    _isTabMatch = isTabMatch;
+     self.wantsLayer = YES;
+     self.layer.cornerRadius = kSuggestionRowCornerRadius;
+ 
+@@ -774,9 +822,11 @@ NSView* MakeSuggestionHeader(NSString* t
+     [self addSubview:_tile];
+ 
+     _imageView = [NSImageView imageViewWithImage:image];
+-    _imageView.symbolConfiguration = [NSImageSymbolConfiguration
+-        configurationWithPointSize:kSuggestionIconPointSize
+-                            weight:NSFontWeightRegular];
++    if (!isFavicon) {
++      _imageView.symbolConfiguration = [NSImageSymbolConfiguration
++          configurationWithPointSize:kSuggestionIconPointSize
++                              weight:NSFontWeightRegular];
++    }
+     _imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
+     [_tile addSubview:_imageView];
+ 
+@@ -792,6 +842,15 @@ NSView* MakeSuggestionHeader(NSString* t
+       [self addSubview:_subtitleLabel];
+     }
+ 
++    if (isTabMatch) {
++      _tabBadgeLabel = [NSTextField labelWithString:@"Switch to Tab"];
++      _tabBadgeLabel.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
++      _tabBadgeLabel.alignment = NSTextAlignmentCenter;
++      _tabBadgeLabel.wantsLayer = YES;
++      _tabBadgeLabel.layer.cornerRadius = 5.0;
++      [self addSubview:_tabBadgeLabel];
++    }
++
+     self.accessibilityElement = YES;
+     self.accessibilityRole = NSAccessibilityButtonRole;
+     self.accessibilityLabel =
+@@ -806,6 +865,29 @@ NSView* MakeSuggestionHeader(NSString* t
+   return YES;
+ }
+ 
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_trackingArea) {
++    [self removeTrackingArea:_trackingArea];
++  }
++  _trackingArea = [[NSTrackingArea alloc]
++      initWithRect:self.bounds
++           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_trackingArea];
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  [self updateColors];
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  [self updateColors];
++}
++
+ - (void)setSelected:(BOOL)selected {
+   if (_selected == selected) {
+     return;
+@@ -840,16 +922,34 @@ NSView* MakeSuggestionHeader(NSString* t
+     _titleLabel.attributedStringValue = title;
+     _subtitleLabel.textColor = _selected ? SelectedSuggestionSubtitleColor()
+                                          : NSColor.secondaryLabelColor;
+-    _imageView.contentTintColor =
+-        _selected ? NSColor.whiteColor : NSColor.labelColor;
+-    NSColor* const tileColor =
+-        _selected ? [NSColor.whiteColor colorWithAlphaComponent:0.2]
+-                  : [NSColor.labelColor colorWithAlphaComponent:0.06];
+-    _tile.layer.backgroundColor = tileColor.CGColor;
+-    // Safari highlights the selected suggestion with the accent color itself,
+-    // which is brighter than the selected content background.
+-    self.layer.backgroundColor =
+-        _selected ? NSColor.controlAccentColor.CGColor : nil;
++    if (_isFavicon) {
++      _imageView.contentTintColor = nil;
++      _tile.layer.backgroundColor =
++          _selected ? NSColor.whiteColor.CGColor : NSColor.clearColor.CGColor;
++    } else {
++      _imageView.contentTintColor =
++          _selected ? NSColor.whiteColor : NSColor.labelColor;
++      _tile.layer.backgroundColor =
++          (_selected ? [NSColor.whiteColor colorWithAlphaComponent:0.2]
++                     : [NSColor.labelColor colorWithAlphaComponent:0.06])
++              .CGColor;
++    }
++    if (_tabBadgeLabel) {
++      _tabBadgeLabel.textColor =
++          _selected ? NSColor.whiteColor : NSColor.secondaryLabelColor;
++      _tabBadgeLabel.layer.backgroundColor =
++          (_selected ? [NSColor.whiteColor colorWithAlphaComponent:0.22]
++                     : [NSColor.labelColor colorWithAlphaComponent:0.06])
++              .CGColor;
++    }
++    if (_selected) {
++      self.layer.backgroundColor = NSColor.controlAccentColor.CGColor;
++    } else if (_hovered) {
++      self.layer.backgroundColor =
++          [NSColor.labelColor colorWithAlphaComponent:0.06].CGColor;
++    } else {
++      self.layer.backgroundColor = nil;
++    }
+   }];
+ }
+ 
+@@ -865,9 +965,17 @@ NSView* MakeSuggestionHeader(NSString* t
+   _imageView.frame = NSMakeRect(iconOrigin, iconOrigin, kSuggestionIconSize,
+                                 kSuggestionIconSize);
+ 
+-  // The title and the secondary line are centered together in the row.
++  CGFloat trailingEdge = width - kSuggestionIconTileInset;
++  if (_tabBadgeLabel) {
++    const CGFloat bw = std::ceil(_tabBadgeLabel.intrinsicContentSize.width) + 12.0;
++    const CGFloat bh = 18.0;
++    _tabBadgeLabel.frame = NSMakeRect(
++        trailingEdge - bw, std::round((height - bh) / 2), bw, bh);
++    trailingEdge -= bw + 6.0;
++  }
++
+   const CGFloat textWidth =
+-      width - kSuggestionTextInset - kSuggestionIconTileInset;
++      std::max<CGFloat>(0, trailingEdge - kSuggestionTextInset);
+   const CGFloat titleHeight = _titleLabel.intrinsicContentSize.height;
+   const CGFloat subtitleHeight =
+       _subtitleLabel ? _subtitleLabel.intrinsicContentSize.height : 0;
+@@ -903,16 +1011,117 @@ NSView* MakeSuggestionHeader(NSString* t
+ 
+ @end
+ 
++@interface GalliumSuggestionDocumentView : NSView
++@end
++
++@implementation GalliumSuggestionDocumentView
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++// Compact 4-column Favorite tile strip shown on empty field focus.
++@interface GalliumFavoriteItemView : NSView
++@property(nonatomic, copy) void (^onClick)(void);
++- (instancetype)initWithTitle:(NSString*)title
++                        image:(NSImage*)image
++                      onClick:(void (^)(void))onClick;
++@end
++
++@implementation GalliumFavoriteItemView {
++  NSView* __strong _iconTile;
++  NSTrackingArea* __strong _trackingArea;
++  BOOL _hovered;
++}
++
++@synthesize onClick = _onClick;
++
++- (instancetype)initWithTitle:(NSString*)title
++                        image:(NSImage*)image
++                      onClick:(void (^)(void))onClick {
++  self = [super initWithFrame:NSMakeRect(0, 0, 92, kFavoriteGridRowHeight)];
++  if (!self) {
++    return nil;
++  }
++  _onClick = [onClick copy];
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = 8.0;
++
++  _iconTile = [[NSView alloc] initWithFrame:NSMakeRect(24, 6, 44, 44)];
++  _iconTile.wantsLayer = YES;
++  _iconTile.layer.cornerRadius = 11.0;
++  _iconTile.layer.backgroundColor =
++      [NSColor.labelColor colorWithAlphaComponent:0.06].CGColor;
++  [self addSubview:_iconTile];
++
++  NSImageView* iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 10, 24, 24)];
++  iv.image = image;
++  iv.imageScaling = NSImageScaleProportionallyUpOrDown;
++  [_iconTile addSubview:iv];
++
++  NSTextField* label = [NSTextField labelWithString:title ?: @""];
++  label.font = [NSFont systemFontOfSize:11];
++  label.textColor = NSColor.labelColor;
++  label.alignment = NSTextAlignmentCenter;
++  label.lineBreakMode = NSLineBreakByTruncatingTail;
++  label.frame = NSMakeRect(4, 54, 84, 15);
++  [self addSubview:label];
++  return self;
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_trackingArea) {
++    [self removeTrackingArea:_trackingArea];
++  }
++  _trackingArea = [[NSTrackingArea alloc]
++      initWithRect:self.bounds
++           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_trackingArea];
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  self.layer.backgroundColor =
++      [NSColor.labelColor colorWithAlphaComponent:0.07].CGColor;
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  self.layer.backgroundColor = nil;
++}
++
++- (void)mouseUp:(NSEvent*)event {
++  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++                    self.bounds) &&
++      _onClick) {
++    _onClick();
++  }
++}
++
++@end
++
+ // A nonactivating child panel keeps the AppKit field editor as first responder.
+ @interface GalliumSuggestionPanel : NSPanel
+ @property(nonatomic, readonly) NSStackView* rows;
++@property(nonatomic, readonly) NSScrollView* scrollView;
+ - (void)addListView:(NSView*)view height:(CGFloat)height;
+ - (void)removeAllListViews;
++- (void)setDocumentWidth:(CGFloat)width contentHeight:(CGFloat)contentHeight;
+ @end
+ 
+-@implementation GalliumSuggestionPanel
++@implementation GalliumSuggestionPanel {
++  GalliumSuggestionDocumentView* __strong _documentView;
++}
+ 
+ @synthesize rows = _rows;
++@synthesize scrollView = _scrollView;
+ 
+ - (BOOL)canBecomeKeyWindow {
+   return NO;
+@@ -942,29 +1151,41 @@ NSView* MakeSuggestionHeader(NSString* t
+       glass.contentView = content;
+       self.contentView = glass;
+     } else {
+-      // Unreachable, since the AppKit toolbar requires macOS 26.
+       self.contentView = content;
+     }
+ 
++    _scrollView = [[NSScrollView alloc] initWithFrame:NSZeroRect];
++    _scrollView.drawsBackground = NO;
++    _scrollView.hasVerticalScroller = YES;
++    _scrollView.autohidesScrollers = YES;
++    _scrollView.borderType = NSNoBorder;
++    _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
++    [content addSubview:_scrollView];
++
++    _documentView = [[GalliumSuggestionDocumentView alloc] initWithFrame:NSZeroRect];
++    _scrollView.documentView = _documentView;
++
+     _rows = [NSStackView stackViewWithViews:@[]];
+     _rows.orientation = NSUserInterfaceLayoutOrientationVertical;
+     _rows.alignment = NSLayoutAttributeLeading;
+     _rows.distribution = NSStackViewDistributionFill;
+     _rows.spacing = 0;
+     _rows.translatesAutoresizingMaskIntoConstraints = NO;
+-    [content addSubview:_rows];
++    [_documentView addSubview:_rows];
++
+     [NSLayoutConstraint activateConstraints:@[
++      [_scrollView.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
++      [_scrollView.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
++      [_scrollView.topAnchor constraintEqualToAnchor:content.topAnchor],
++      [_scrollView.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+       [_rows.leadingAnchor
+-          constraintEqualToAnchor:content.leadingAnchor
++          constraintEqualToAnchor:_documentView.leadingAnchor
+                          constant:kSuggestionPanelHorizontalInset],
+       [_rows.trailingAnchor
+-          constraintEqualToAnchor:content.trailingAnchor
++          constraintEqualToAnchor:_documentView.trailingAnchor
+                          constant:-kSuggestionPanelHorizontalInset],
+-      [_rows.topAnchor constraintEqualToAnchor:content.topAnchor
++      [_rows.topAnchor constraintEqualToAnchor:_documentView.topAnchor
+                                       constant:kSuggestionPanelVerticalInset],
+-      [_rows.bottomAnchor
+-          constraintLessThanOrEqualToAnchor:content.bottomAnchor
+-                                   constant:-kSuggestionPanelVerticalInset],
+     ]];
+   }
+   return self;
+@@ -980,6 +1201,11 @@ NSView* MakeSuggestionHeader(NSString* t
+   ]];
+ }
+ 
++- (void)setDocumentWidth:(CGFloat)width contentHeight:(CGFloat)contentHeight {
++  _documentView.frame = NSMakeRect(
++      0, 0, width, contentHeight + 2 * kSuggestionPanelVerticalInset);
++}
++
+ - (void)removeAllListViews {
+   for (NSView* view in _rows.arrangedSubviews.copy) {
+     [view removeFromSuperview];
+@@ -1012,7 +1238,11 @@ void AppKitOmniboxPopupView::InvalidateL
+   for (NSView* view in panel_.rows.arrangedSubviews) {
+     if ([view isKindOfClass:[GalliumSuggestionRow class]]) {
+       GalliumSuggestionRow* const row = static_cast<GalliumSuggestionRow*>(view);
+-      row.selected = static_cast<size_t>(row.index) == selected;
++      const BOOL isSel = static_cast<size_t>(row.index) == selected;
++      row.selected = isSel;
++      if (isSel) {
++        [row scrollRectToVisible:row.bounds];
++      }
+     }
+   }
+ }
+@@ -1044,6 +1274,7 @@ GalliumSuggestionRow* AppKitOmniboxPopup
+   NSString* subtitle;
+   NSUInteger primaryLength;
+   NSImage* image;
++  BOOL isFavicon = NO;
+   if (AutocompleteMatch::IsSearchType(match.type)) {
+     title = contents;
+     subtitle = description;
+@@ -1063,15 +1294,19 @@ GalliumSuggestionRow* AppKitOmniboxPopup
+         match.destination_url,
+         base::BindOnce(&AppKitOmniboxPopupView::OnFaviconFetched,
+                        weak_factory_.GetWeakPtr()));
+-    image = favicon.IsEmpty() ? SuggestionSymbol(@"globe") : favicon.ToNSImage();
++    isFavicon = !favicon.IsEmpty();
++    image = isFavicon ? favicon.ToNSImage() : SuggestionSymbol(@"globe");
+   }
+ 
++  const BOOL isTabMatch = match.has_tab_match.value_or(false);
+   GalliumSuggestionRow* const row =
+       [[GalliumSuggestionRow alloc] initWithIndex:index
+                                             image:image
+                                             title:title
+                                     primaryLength:primaryLength
+-                                         subtitle:subtitle];
++                                         subtitle:subtitle
++                                        isFavicon:isFavicon
++                                       isTabMatch:isTabMatch];
+   base::WeakPtr<AppKitOmniboxPopupView> weak_this = weak_factory_.GetWeakPtr();
+   row.onAccept = ^(NSInteger accepted_index) {
+     if (weak_this) {
+@@ -1087,8 +1322,8 @@ void AppKitOmniboxPopupView::UpdatePopup
+       controller()->autocomplete_controller()->result();
+   GalliumUnifiedFieldView* const field = location_bar_->field();
+   NSWindow* const parent = field.window;
+-  if (!field.isEditing || !parent || result.empty() ||
+-      field.fieldEditor.hasMarkedText) {
++
++  if (!field.isEditing || !parent || field.fieldEditor.hasMarkedText) {
+     [panel_.parentWindow removeChildWindow:panel_];
+     [panel_ orderOut:nil];
+     if (manager->popup_state() == OmniboxPopupState::kClassic) {
+@@ -1096,48 +1331,125 @@ void AppKitOmniboxPopupView::UpdatePopup
+     }
+     return;
+   }
++
+   if (!panel_) {
+     panel_ = [[GalliumSuggestionPanel alloc] init];
+   }
+-
+-  // Like Safari, the first suggestion is the top hit. The ones after it are
+-  // grouped under a header for searches or for bookmarks and history.
+   [panel_ removeAllListViews];
+   CGFloat contentHeight = 0;
+-  std::optional<bool> groupIsSearch;
+-  for (size_t i = 0; i < result.size(); ++i) {
+-    const AutocompleteMatch& match = result.match_at(i);
+-    if (controller()->IsSuggestionHidden(match)) {
+-      continue;
+-    }
+-    const bool isSearch = AutocompleteMatch::IsSearchType(match.type);
+-    const bool isTopHit = panel_.rows.arrangedSubviews.count == 0;
+-    if (!isTopHit && groupIsSearch != isSearch) {
+-      groupIsSearch = isSearch;
+-      NSString* const header =
+-          isSearch ? SearchSuggestionsHeader(
+-                         controller()->client()->GetTemplateURLService())
+-                   : @"Bookmarks and History";
+-      [panel_ addListView:MakeSuggestionHeader(header)
+-                   height:kSuggestionHeaderHeight];
+-      contentHeight += kSuggestionHeaderHeight;
++
++  if (result.empty()) {
++    // Empty-focus Favorites grid when bookmarks bar has entries.
++    bookmarks::BookmarkModel* const bm =
++        BookmarkModelFactory::GetForBrowserContext(location_bar_->GetProfile());
++    std::vector<const bookmarks::BookmarkNode*> favorites;
++    if (bm && bm->loaded() && bm->bookmark_bar_node()) {
++      for (const auto& child : bm->bookmark_bar_node()->children()) {
++        if (child->is_url()) {
++          favorites.push_back(child.get());
++          if (favorites.size() >= 8) {
++            break;
++          }
++        }
++      }
++    }
++    if (favorites.empty()) {
++      [panel_.parentWindow removeChildWindow:panel_];
++      [panel_ orderOut:nil];
++      if (manager->popup_state() == OmniboxPopupState::kClassic) {
++        manager->SetPopupState(OmniboxPopupState::kNone);
++      }
++      return;
++    }
++
++    [panel_ addListView:MakeSuggestionHeader(@"Favorites")
++                 height:kSuggestionHeaderHeight];
++    contentHeight += kSuggestionHeaderHeight;
++
++    const size_t cols = 4;
++    for (size_t rowStart = 0; rowStart < favorites.size(); rowStart += cols) {
++      NSStackView* rowStack = [NSStackView stackViewWithViews:@[]];
++      rowStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
++      rowStack.distribution = NSStackViewDistributionFillEqually;
++      rowStack.spacing = 6.0;
++      for (size_t c = 0; c < cols; ++c) {
++        size_t idx = rowStart + c;
++        if (idx < favorites.size()) {
++          const bookmarks::BookmarkNode* node = favorites[idx];
++          const GURL targetUrl = node->url();
++          const gfx::Image fav = controller()->client()->GetFaviconForPageUrl(
++              targetUrl,
++              base::BindOnce(&AppKitOmniboxPopupView::OnFaviconFetched,
++                             weak_factory_.GetWeakPtr()));
++          NSImage* iconImg =
++              fav.IsEmpty() ? SuggestionSymbol(@"globe") : fav.ToNSImage();
++          base::WeakPtr<AppKitOmniboxPopupView> weak_this =
++              weak_factory_.GetWeakPtr();
++          GalliumFavoriteItemView* tile = [[GalliumFavoriteItemView alloc]
++              initWithTitle:base::SysUTF16ToNSString(node->GetTitle())
++                      image:iconImg
++                    onClick:^{
++                      if (!weak_this) {
++                        return;
++                      }
++                      [weak_this->location_bar_->field() endEditing];
++                      if (content::WebContents* wc =
++                              weak_this->location_bar_->GetWebContents()) {
++                        wc->OpenURL(
++                            content::OpenURLParams(
++                                targetUrl, content::Referrer(),
++                                WindowOpenDisposition::kCurrentTab,
++                                ui::PAGE_TRANSITION_AUTO_BOOKMARK, false),
++                            {});
++                      }
++                    }];
++          [rowStack addArrangedSubview:tile];
++        } else {
++          [rowStack addArrangedSubview:[[NSView alloc] init]];
++        }
++      }
++      [panel_ addListView:rowStack height:kFavoriteGridRowHeight];
++      contentHeight += kFavoriteGridRowHeight;
++    }
++  } else {
++    // Like Safari, the first suggestion is the top hit. The ones after it are
++    // grouped under a header for searches or for bookmarks and history.
++    std::optional<bool> groupIsSearch;
++    for (size_t i = 0; i < result.size(); ++i) {
++      const AutocompleteMatch& match = result.match_at(i);
++      if (controller()->IsSuggestionHidden(match)) {
++        continue;
++      }
++      const bool isSearch = AutocompleteMatch::IsSearchType(match.type);
++      const bool isTopHit = panel_.rows.arrangedSubviews.count == 0;
++      if (!isTopHit && groupIsSearch != isSearch) {
++        groupIsSearch = isSearch;
++        NSString* const header =
++            isSearch ? SearchSuggestionsHeader(
++                           controller()->client()->GetTemplateURLService())
++                     : @"Bookmarks and History";
++        [panel_ addListView:MakeSuggestionHeader(header)
++                     height:kSuggestionHeaderHeight];
++        contentHeight += kSuggestionHeaderHeight;
++      }
++      [panel_ addListView:MakeRow(match, i) height:kSuggestionRowHeight];
++      contentHeight += kSuggestionRowHeight;
+     }
+-    [panel_ addListView:MakeRow(match, i) height:kSuggestionRowHeight];
+-    contentHeight += kSuggestionRowHeight;
+   }
+ 
+-  // The list hangs below the field, centered on it.
+   const NSRect anchor =
+       [parent convertRectToScreen:[field convertRect:field.bounds toView:nil]];
+   const NSRect screen = parent.screen.visibleFrame;
+   const CGFloat width = std::min(
+       NSWidth(screen), std::max(kSuggestionPanelMinimumWidth, NSWidth(anchor)));
+   const CGFloat height = std::min(
+-      NSHeight(screen), contentHeight + 2 * kSuggestionPanelVerticalInset);
++      std::min(NSHeight(screen), kSuggestionMaxPanelHeight),
++      contentHeight + 2 * kSuggestionPanelVerticalInset);
+   const CGFloat x = std::clamp(NSMidX(anchor) - width / 2, NSMinX(screen),
+                                NSMaxX(screen) - width);
+   const CGFloat y =
+       std::max(NSMinY(screen), NSMinY(anchor) - kSuggestionPanelGap - height);
++  [panel_ setDocumentWidth:width contentHeight:contentHeight];
+   [panel_ setFrame:NSMakeRect(x, y, width, height) display:YES];
+   InvalidateLine(controller()->edit_model()->GetPopupSelection().line);
+   if (panel_.parentWindow != parent) {
+@@ -1259,7 +1571,7 @@ LocationBarModel* AppKitLocationBar::Get
+ 
+ std::optional<bubble_anchor_util::AnchorConfiguration>
+ AppKitLocationBar::GetChipAnchor() {
+-  return BrowserView::GetBrowserViewForBrowser(browser_)->GetLocationBarView()->GetChipAnchor();
++  return std::nullopt;
+ }
+ 
+ ChipController* AppKitLocationBar::GetChipController() {
+--- a/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
++++ b/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+@@ -14,10 +14,16 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
+ #include "chrome/browser/download/download_commands.h"
+ #include "chrome/browser/extensions/extension_context_menu_model.h"
++#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
++#include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/omnibox/browser/location_bar_model.h"
++#include "components/security_state/core/security_state.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/chrome_pages.h"
+@@ -1016,55 +1022,158 @@ void AppKitToolbarMac::ShowPageMenu(NSBu
+   [menu_controller_ cancel];
+   base::WeakPtr<AppKitToolbarMac> weak_this = weak_ptr_factory_.GetWeakPtr();
+   BrowserWindowInterface* const browser = browser_view_->browser();
+-
+-  NSMutableArray<GalliumPageMenuItem*>* const items = [NSMutableArray array];
+   content::WebContents* const contents =
+       tab_strip_model()->GetActiveWebContents();
+-  zoom::ZoomController* const zoom_controller =
+-      contents ? zoom::ZoomController::FromWebContents(contents) : nullptr;
+-  if (zoom_controller) {
+-    const double zoom_factor =
+-        blink::ZoomLevelToZoomFactor(zoom_controller->GetZoomLevel());
+-    const std::vector<double> zoom_factors =
+-        zoom::PageZoom::PresetZoomFactors(zoom_factor);
+-    NSMutableArray<NSString*>* const choices = [NSMutableArray array];
+-    NSInteger selected_choice = 0;
+-    for (size_t i = 0; i < zoom_factors.size(); ++i) {
+-      [choices addObject:[NSString stringWithFormat:@"%d%%",
+-                                                    static_cast<int>(std::round(
+-                                                        zoom_factors[i] * 100))]];
+-      if (std::abs(zoom_factors[i] - zoom_factor) <
+-          std::abs(zoom_factors[selected_choice] - zoom_factor)) {
+-        selected_choice = static_cast<NSInteger>(i);
+-      }
++
++  auto get_zoom_percent = [weak_this]() -> NSInteger {
++    if (!weak_this) {
++      return 100;
+     }
+-    [items addObject:[GalliumPageMenuItem
+-                          itemWithTitle:@"Zoom"
+-                             symbolName:@"plus.magnifyingglass"
+-                                choices:choices
+-                         selectedChoice:selected_choice
+-                          choiceHandler:^(NSInteger choice) {
+-                            if (weak_this) {
+-                              weak_this->SetPageZoom(zoom_factors[choice]);
+-                            }
+-                          }]];
+-  }
+-  [items addObject:[GalliumPageMenuItem
+-                       itemWithTitle:@"Find on Page…"
+-                          symbolName:@"text.page.badge.magnifyingglass"
+-                             handler:^{
+-                               if (weak_this) {
+-                                 chrome::ExecuteCommand(browser, IDC_FIND);
+-                               }
+-                             }]];
+-  [items addObject:[GalliumPageMenuItem itemWithTitle:@"Website Settings…"
+-                                           symbolName:@"gear"
+-                                              handler:^{
+-                                                if (weak_this) {
+-                                                  weak_this->ShowSiteInformation();
+-                                                }
+-                                              }]];
+-  page_menu_ = [[GalliumPageMenu alloc] initWithSections:@[ items ]];
++    content::WebContents* wc =
++        weak_this->tab_strip_model()->GetActiveWebContents();
++    auto* zc = wc ? zoom::ZoomController::FromWebContents(wc) : nullptr;
++    return zc ? static_cast<NSInteger>(std::round(
++                    blink::ZoomLevelToZoomFactor(zc->GetZoomLevel()) * 100.0))
++              : 100;
++  };
++
++  // Section 1: Inline Zoom stepper (- | 100% | +).
++  NSMutableArray<GalliumPageMenuItem*>* const zoom_section =
++      [NSMutableArray array];
++  [zoom_section addObject:[GalliumPageMenuItem
++      zoomItemWithPercent:get_zoom_percent()
++                onZoomOut:^NSInteger {
++                  if (!weak_this) {
++                    return 100;
++                  }
++                  chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                         IDC_ZOOM_MINUS);
++                  weak_this->UpdateActiveTabState();
++                  return get_zoom_percent();
++                }
++                  onReset:^NSInteger {
++                    if (!weak_this) {
++                      return 100;
++                    }
++                    chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                           IDC_ZOOM_NORMAL);
++                    weak_this->UpdateActiveTabState();
++                    return get_zoom_percent();
++                  }
++                 onZoomIn:^NSInteger {
++                   if (!weak_this) {
++                     return 100;
++                   }
++                   chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                          IDC_ZOOM_PLUS);
++                   weak_this->UpdateActiveTabState();
++                   return get_zoom_percent();
++                 }]];
++
++  // Section 2: Page actions.
++  NSMutableArray<GalliumPageMenuItem*>* const page_section =
++      [NSMutableArray array];
++  [page_section addObject:[GalliumPageMenuItem
++      itemWithTitle:@"Find on Page…"
++         symbolName:@"text.page.badge.magnifyingglass"
++            handler:^{
++              if (weak_this) {
++                chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                       IDC_FIND);
++              }
++            }]];
++  if (chrome::IsCommandEnabled(browser, IDC_SHOW_TRANSLATE)) {
++    [page_section addObject:[GalliumPageMenuItem
++        itemWithTitle:@"Translate Page…"
++           symbolName:@"translate"
++              handler:^{
++                if (weak_this) {
++                  chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                         IDC_SHOW_TRANSLATE);
++                }
++              }]];
++  }
++
++  // Section 3: Bookmarks, Reading List, Copy Link.
++  NSMutableArray<GalliumPageMenuItem*>* const save_section =
++      [NSMutableArray array];
++  bookmarks::BookmarkModel* const bookmark_model =
++      BookmarkModelFactory::GetForBrowserContext(browser_view_->GetProfile());
++  const bool bookmarked = bookmark_model && contents &&
++                          bookmark_model->IsBookmarked(contents->GetVisibleURL());
++  [save_section addObject:[GalliumPageMenuItem
++      itemWithTitle:(bookmarked ? @"Edit Bookmark…" : @"Add Bookmark…")
++         symbolName:(bookmarked ? @"star.fill" : @"star")
++          tintColor:(bookmarked ? NSColor.controlAccentColor : nil)
++            handler:^{
++              if (weak_this) {
++                chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                       IDC_BOOKMARK_THIS_TAB);
++              }
++            }]];
++  [save_section addObject:[GalliumPageMenuItem
++      itemWithTitle:@"Add to Reading List"
++         symbolName:@"eyeglasses"
++            handler:^{
++              if (weak_this) {
++                chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                       IDC_READING_LIST_MENU_ADD_TAB);
++              }
++            }]];
++  if (contents && contents->GetVisibleURL().is_valid()) {
++    NSString* const spec =
++        base::SysUTF8ToNSString(contents->GetVisibleURL().spec());
++    [save_section addObject:[GalliumPageMenuItem
++        itemWithTitle:@"Copy Link"
++           symbolName:@"link"
++              handler:^{
++                NSPasteboard* pb = [NSPasteboard generalPasteboard];
++                [pb clearContents];
++                [pb setString:spec forType:NSPasteboardTypeString];
++              }]];
++  }
++
++  // Section 4: Settings, Export, Inspect.
++  NSMutableArray<GalliumPageMenuItem*>* const tools_section =
++      [NSMutableArray array];
++  [tools_section addObject:[GalliumPageMenuItem
++      itemWithTitle:@"Website Settings…"
++         symbolName:@"gear"
++            handler:^{
++              if (weak_this) {
++                weak_this->ShowSiteInformation();
++              }
++            }]];
++  [tools_section addObject:[GalliumPageMenuItem
++      itemWithTitle:@"Print…"
++         symbolName:@"printer"
++            handler:^{
++              if (weak_this) {
++                chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                       IDC_PRINT);
++              }
++            }]];
++  [tools_section addObject:[GalliumPageMenuItem
++      itemWithTitle:@"Save Page As…"
++         symbolName:@"square.and.arrow.down"
++            handler:^{
++              if (weak_this) {
++                chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                       IDC_SAVE_PAGE);
++              }
++            }]];
++  [tools_section addObject:[GalliumPageMenuItem
++      itemWithTitle:@"Inspect Element"
++         symbolName:@"chevron.left.forwardslash.chevron.right"
++            handler:^{
++              if (weak_this) {
++                chrome::ExecuteCommand(weak_this->browser_view_->browser(),
++                                       IDC_DEV_TOOLS_INSPECT);
++              }
++            }]];
++
++  page_menu_ = [[GalliumPageMenu alloc]
++      initWithSections:@[ zoom_section, page_section, save_section, tools_section ]];
+   [page_menu_ showFromView:button];
+ }
+ 
+@@ -1316,5 +1425,31 @@ void AppKitToolbarMac::UpdateActiveTabSt
+   field_.loadProgress =
+       contents && contents->IsLoading() ? contents->GetLoadProgress() : -1;
+   field_.showsCloseButton = tab_strip_model()->count() > 1;
++
++  const auto* zoom_controller =
++      contents ? zoom::ZoomController::FromWebContents(contents) : nullptr;
++  const int zoom_pct =
++      zoom_controller
++          ? static_cast<int>(std::round(
++                blink::ZoomLevelToZoomFactor(zoom_controller->GetZoomLevel()) *
++                100.0))
++          : 100;
++  field_.zoomBadgeText =
++      zoom_pct != 100 ? [NSString stringWithFormat:@"%d%%", zoom_pct] : nil;
++
++  const auto sec = location_bar_->GetLocationBarModel()->GetSecurityLevel();
++  field_.notSecure =
++      (sec == security_state::WARNING || sec == security_state::DANGEROUS);
++
++  bool capturing = false;
++  if (contents) {
++    if (auto indicator = MediaCaptureDevicesDispatcher::GetInstance()
++                             ->GetMediaStreamCaptureIndicator()) {
++      capturing = indicator->IsCapturingVideo(contents) ||
++                  indicator->IsCapturingAudio(contents);
++    }
++  }
++  field_.capturingMedia = capturing;
++
+   location_bar_->UpdateFieldDisplay();
+ }

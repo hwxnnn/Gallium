@@ -1,0 +1,29 @@
+--- a/components/gallium_services/gallium_services_helpers.cc
++++ b/components/gallium_services/gallium_services_helpers.cc
+@@ -28,7 +28,6 @@
+ #endif
+ 
+ #if defined(UPDATES_SUPPORTED)
+-constexpr std::string_view kUpdateBaseUrl = "https://updates.helium.computer/";
+ constexpr const char kUpdatePath[] =
+ #if BUILDFLAG(IS_MAC)
+     "mac/appcast-" CPU_ARCH_STR ".xml";
+@@ -150,12 +149,12 @@
+ 
+ #if defined(UPDATES_SUPPORTED)
+   const auto* command_line = base::CommandLine::ForCurrentProcess();
+-  std::string baseUrl(kUpdateBaseUrl);
+-  if (command_line->HasSwitch(gallium::kUpdateServerUrlCommandLine)) {
+-    baseUrl =
+-        command_line->GetSwitchValueASCII(gallium::kUpdateServerUrlCommandLine);
+-  }
+-  return GURL(baseUrl).Resolve(kUpdatePath);
++  const GURL update_server(
++      command_line->GetSwitchValueASCII(kUpdateServerUrlCommandLine));
++  if (!update_server.is_valid() || !update_server.SchemeIsHTTPOrHTTPS()) {
++    return GetDummyURL();
++  }
++  return update_server.Resolve(kUpdatePath);
+ #else
+   return GetDummyURL();
+ #endif

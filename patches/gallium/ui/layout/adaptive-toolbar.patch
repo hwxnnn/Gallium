@@ -1,0 +1,168 @@
+--- a/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
++++ b/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
+@@ -85,6 +85,29 @@ NSColor* Tint(NSColor* color, CGFloat al
+                              alpha:1];
+ }
+ 
++void SetLayerColor(CALayer* layer,
++                   NSString* key_path,
++                   CGColorRef color,
++                   bool animated) {
++  id previous_color =
++      animated ? [(layer.presentationLayer ?: layer) valueForKeyPath:key_path]
++               : nil;
++  if (previous_color &&
++      !CGColorEqualToColor((__bridge CGColorRef)previous_color, color)) {
++    CABasicAnimation* transition =
++        [CABasicAnimation animationWithKeyPath:key_path];
++    transition.fromValue = previous_color;
++    transition.toValue = (__bridge id)color;
++    transition.duration = 0.18;
++    transition.timingFunction = [CAMediaTimingFunction
++        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++    [layer addAnimation:transition forKey:key_path];
++  } else {
++    [layer removeAnimationForKey:key_path];
++  }
++  [layer setValue:(__bridge id)color forKeyPath:key_path];
++}
++
+ NSColor* GetCapsuleColor(NSColor* toolbar_color) {
+   return Tint(toolbar_color, 0.09);
+ }
+@@ -756,8 +779,12 @@ double Now() {
+   if ([_toolbarColor isEqual:toolbarColor]) {
+     return;
+   }
++  const bool reduce_motion =
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++  const bool animate = self.window && !reduce_motion &&
++                       IsDark(_toolbarColor) == IsDark(toolbarColor);
+   _toolbarColor = [toolbarColor copy];
+-  [self updateColors];
++  [self updateColorsAnimated:animate];
+ }
+ 
+ - (void)setCenteringFrameInWindow:(NSRect)centeringFrameInWindow {
+@@ -769,16 +796,27 @@ double Now() {
+ }
+ 
+ - (void)updateColors {
++  [self updateColorsAnimated:NO];
++}
++
++- (void)updateColorsAnimated:(BOOL)animated {
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+-  _capsuleLayer.backgroundColor = GetCapsuleColor(_toolbarColor).CGColor;
+-  _hoverPillLayer.backgroundColor = GetHoveredTabColor(_toolbarColor).CGColor;
+-  _activePillView.layer.backgroundColor =
+-      GetActiveTabColor(_toolbarColor).CGColor;
+-  _activePillView.layer.borderColor =
+-      GetActiveTabEdgeColor(_toolbarColor).CGColor;
++  const CGFloat capsule_opacity =
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency
++          ? 1 : 0.82;
++  SetLayerColor(_capsuleLayer, @"backgroundColor",
++                [GetCapsuleColor(_toolbarColor)
++                    colorWithAlphaComponent:capsule_opacity].CGColor, animated);
++  SetLayerColor(_hoverPillLayer, @"backgroundColor",
++                GetHoveredTabColor(_toolbarColor).CGColor, animated);
++  SetLayerColor(_activePillView.layer, @"backgroundColor",
++                GetActiveTabColor(_toolbarColor).CGColor, animated);
++  SetLayerColor(_activePillView.layer, @"borderColor",
++                GetActiveTabEdgeColor(_toolbarColor).CGColor, animated);
+   for (CALayer* separator in _separatorLayers) {
+-    separator.backgroundColor = GetSeparatorColor(_toolbarColor).CGColor;
++    SetLayerColor(separator, @"backgroundColor",
++                  GetSeparatorColor(_toolbarColor).CGColor, animated);
+   }
+   [CATransaction commit];
+   for (GalliumTabBarItem* item in _items) {
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -879,6 +879,7 @@ void BrowserNativeWidgetMac::UpdateAppKi
+     appkit_toolbar_.reset();
+   }
+   browser_view_->InvalidateLayout();
++  UpdateBackground();
+ }
+ 
+ void BrowserNativeWidgetMac::UpdateBackground() {
+@@ -943,7 +944,11 @@ void BrowserNativeWidgetMac::UpdateBackg
+   }
+ 
+   const auto color_mode = widget->GetColorMode();
+-  const SkColor theme_color = widget->GetColorProvider()->GetColor(kColorToolbar);
++  SkColor theme_color = widget->GetColorProvider()->GetColor(kColorToolbar);
++  if (appkit_toolbar_) {
++    theme_color = safari_tab_bar::GetToolbarColor(browser_view_->browser(),
++                                                theme_color);
++  }
+   if (last_color_mode_ == color_mode && last_theme_color_ == theme_color) {
+     return;
+   }
+@@ -970,7 +975,7 @@ void BrowserNativeWidgetMac::SetToolbarG
+     std::optional<std::vector<gfx::RectF>> platters) {
+   // The toolbar sets the platters again when the page's color, which tints the
+   // backdrop, changes.
+-  if (toolbar_glass_platters_ == platters &&
++  if (!appkit_toolbar_ && toolbar_glass_platters_ == platters &&
+       toolbar_glass_backdrop_color_ == GetToolbarGlassBackdropColor()) {
+     return;
+   }
+@@ -1010,7 +1015,10 @@ void BrowserNativeWidgetMac::UpdateToolb
+     [browser_window setUsesToolbarTrafficLightsInset:appkit_toolbar_ || toolbar_glass_platters_.has_value()];
+   }
+   if (appkit_toolbar_ && GetWidget() && GetWidget()->GetColorProvider()) {
+-    appkit_toolbar_->SetToolbarColor(safari_tab_bar::GetToolbarColor(browser_view_->browser(), GetWidget()->GetColorProvider()->GetColor(kColorToolbar)));
++    UpdateBackgroundColor();
++    appkit_toolbar_->SetToolbarColor(safari_tab_bar::GetToolbarColor(
++        browser_view_->browser(),
++        GetWidget()->GetColorProvider()->GetColor(kColorToolbar)));
+   }
+   if (!toolbar_glass_platters_ || appkit_toolbar_) {
+     if (toolbar_glass_view_) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1543,7 +1543,9 @@ void ToolbarView::Update(WebContents* ta
+   }
+ 
+   if (safari_page_color_observer_) {
+-    safari_page_color_observer_->Observe(tab);
++    // Toolbar updates can pass a null |tab| to preserve the omnibox state.
++    // The page tint still follows the selected tab.
++    safari_page_color_observer_->Observe(GetWebContents());
+     UpdateSafariPageColor();
+   }
+ }
+@@ -2815,20 +2817,22 @@ void ToolbarView::UpdateSafariPageColor(
+   // appearance, so colors that would turn the toolbar from light to dark or
+   // back are left out. Like Safari's start page, the browser's own pages leave
+   // the toolbar alone.
++  const SkColor theme_color = GetColorProvider()->GetColor(kColorToolbar);
++  const auto can_use_color = [theme_color](std::optional<SkColor> color) {
++    return color && SkColorGetA(*color) == SK_AlphaOPAQUE &&
++           color_utils::IsDark(*color) == color_utils::IsDark(theme_color);
++  };
+   std::optional<SkColor> page_color;
+   content::WebContents* const web_contents =
+       safari_page_color_observer_->web_contents();
+   if (web_contents && !web_contents->GetWebUI()) {
+     page_color = web_contents->GetThemeColor();
+-    if (!page_color) {
++    if (!can_use_color(page_color)) {
+       page_color = web_contents->GetBackgroundColor();
+     }
+-  }
+-  const SkColor theme_color = GetColorProvider()->GetColor(kColorToolbar);
+-  if (page_color &&
+-      (SkColorGetA(*page_color) != SK_AlphaOPAQUE ||
+-       color_utils::IsDark(*page_color) != color_utils::IsDark(theme_color))) {
+-    page_color.reset();
++    if (!can_use_color(page_color)) {
++      page_color.reset();
++    }
+   }
+   if (layout_controller->safari_page_color() == page_color) {
+     return;

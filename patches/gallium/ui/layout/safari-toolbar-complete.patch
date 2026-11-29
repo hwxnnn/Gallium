@@ -1,0 +1,5106 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -138,7 +138,7 @@ void RegisterBrowserUserPrefs(user_prefs
+ 
+   registry->RegisterBooleanPref(prefs::kShowZoomIndicator, true);
+ 
+-  registry->RegisterBooleanPref(prefs::kGalliumRoundedFrame, true);
++  registry->RegisterBooleanPref(prefs::kGalliumRoundedFrame, !BUILDFLAG(IS_MAC));
+ 
+   registry->RegisterBooleanPref(prefs::kGalliumNativeFrameMaterials, false);
+ 
+--- a/chrome/browser/ui/cocoa/gallium/BUILD.gn
++++ b/chrome/browser/ui/cocoa/gallium/BUILD.gn
+@@ -10,14 +10,22 @@ source_set("gallium") {
+   sources = [
+     "browser_toolbar.h",
+     "browser_toolbar.mm",
++    "downloads_popover.h",
++    "downloads_popover.mm",
++    "extensions_popover.h",
++    "extensions_popover.mm",
+     "page_menu.h",
+     "page_menu.mm",
++    "separate_tab_bar_view.h",
++    "separate_tab_bar_view.mm",
+     "spring.cc",
+     "spring.h",
+     "tab_bar_layout.cc",
+     "tab_bar_layout.h",
+     "tab_bar_view.h",
+     "tab_bar_view.mm",
++    "tab_hover_preview.h",
++    "tab_hover_preview.mm",
+     "unified_field.h",
+     "unified_field.mm",
+   ]
+--- a/chrome/browser/ui/cocoa/gallium/browser_toolbar.h
++++ b/chrome/browser/ui/cocoa/gallium/browser_toolbar.h
+@@ -9,6 +9,7 @@
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
++@class GalliumExtensionEntry;
+ @class GalliumTabBarView;
+ 
+ @protocol GalliumBrowserToolbarDelegate <NSObject>
+@@ -18,6 +19,11 @@ NS_ASSUME_NONNULL_BEGIN
+ - (void)browserToolbarGoForward:(id)sender;
+ - (void)browserToolbarNewTab:(id)sender;
+ - (void)browserToolbarShowTabOverview:(id)sender;
++- (void)browserToolbarToggleDownloads:(NSView*)anchorView;
++- (void)browserToolbarToggleExtensions:(NSView*)anchorView;
++- (void)browserToolbarActivateExtension:(NSString*)actionId
++                             anchorView:(NSView*)anchorView;
++- (nullable NSMenu*)browserToolbarContextMenuForExtension:(NSString*)actionId;
+ 
+ // The history menus that pressing and holding the back and forward buttons
+ // show.
+@@ -48,6 +54,19 @@ NS_ASSUME_NONNULL_BEGIN
+ @property(nonatomic) BOOL canGoBack;
+ @property(nonatomic) BOOL canGoForward;
+ 
++@property(nonatomic) BOOL sidebarOpen;
++@property(nonatomic) BOOL separateTabBarMode;
++@property(nonatomic) BOOL privateBrowsing;
++@property(nonatomic) BOOL downloadsVisible;
++// Downloads progress in [0.0, 1.0], or < 0.0 when no active progress ring.
++@property(nonatomic) double downloadsProgress;
++// Container view placed inside the Separate Tab Bar toolbar's location item.
++@property(nonatomic, readonly, nullable) NSView* separateFieldContainerView;
++
++- (void)setPinnedExtensions:(NSArray<GalliumExtensionEntry*>*)extensions;
++- (nullable NSView*)viewForExtensionIdentifier:(NSString*)actionId;
++- (void)runCustomizationPalette:(nullable id)sender;
++
+ // Puts the toolbar in window, or takes it out.
+ - (void)installInWindow:(NSWindow*)window;
+ - (void)uninstall;
+@@ -63,6 +82,10 @@ NS_ASSUME_NONNULL_BEGIN
+ extern NSToolbarItemIdentifier const kGalliumSidebarToolbarItemIdentifier;
+ extern NSToolbarItemIdentifier const kGalliumBackForwardToolbarItemIdentifier;
+ extern NSToolbarItemIdentifier const kGalliumTabBarToolbarItemIdentifier;
++extern NSToolbarItemIdentifier const kGalliumLocationFieldToolbarItemIdentifier;
++extern NSToolbarItemIdentifier const kGalliumDownloadsToolbarItemIdentifier;
++extern NSToolbarItemIdentifier const kGalliumExtensionsToolbarItemIdentifier;
++extern NSToolbarItemIdentifier const kGalliumPrivateBadgeToolbarItemIdentifier;
+ extern NSToolbarItemIdentifier const kGalliumShareToolbarItemIdentifier;
+ extern NSToolbarItemIdentifier const kGalliumNewTabToolbarItemIdentifier;
+ extern NSToolbarItemIdentifier const kGalliumTabOverviewToolbarItemIdentifier;
+--- a/chrome/browser/ui/cocoa/gallium/browser_toolbar.mm
++++ b/chrome/browser/ui/cocoa/gallium/browser_toolbar.mm
+@@ -1,9 +1,14 @@
+-// Copyright 2026 The Helium Authors
++// Copyright 2026 The Gallium Authors
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+ #import "chrome/browser/ui/cocoa/gallium/browser_toolbar.h"
+ 
++#import <QuartzCore/QuartzCore.h>
++#include <algorithm>
++#include <cmath>
++
++#import "chrome/browser/ui/cocoa/gallium/extensions_popover.h"
+ #import "chrome/browser/ui/cocoa/gallium/tab_bar_view.h"
+ 
+ NSToolbarItemIdentifier const kGalliumSidebarToolbarItemIdentifier =
+@@ -12,6 +17,14 @@ NSToolbarItemIdentifier const kGalliumBa
+     @"BackForwardToolbarIdentifier";
+ NSToolbarItemIdentifier const kGalliumTabBarToolbarItemIdentifier =
+     @"UnifiedTabBarToolbarIdentifier";
++NSToolbarItemIdentifier const kGalliumLocationFieldToolbarItemIdentifier =
++    @"LocationFieldToolbarIdentifier";
++NSToolbarItemIdentifier const kGalliumDownloadsToolbarItemIdentifier =
++    @"DownloadsToolbarIdentifier";
++NSToolbarItemIdentifier const kGalliumExtensionsToolbarItemIdentifier =
++    @"ExtensionsToolbarIdentifier";
++NSToolbarItemIdentifier const kGalliumPrivateBadgeToolbarItemIdentifier =
++    @"PrivateBadgeToolbarIdentifier";
+ NSToolbarItemIdentifier const kGalliumShareToolbarItemIdentifier =
+     @"ShareToolbarIdentifier";
+ NSToolbarItemIdentifier const kGalliumNewTabToolbarItemIdentifier =
+@@ -25,28 +38,47 @@ NSToolbarItemIdentifier const kBackToolb
+     @"BackToolbarIdentifier";
+ NSToolbarItemIdentifier const kForwardToolbarItemIdentifier =
+     @"ForwardToolbarIdentifier";
+-
+-// Safari's toolbar items draw their symbols at this size.
+-constexpr CGFloat kSymbolPointSize = 13;
+-
+-// The tab bar takes the space that the other items leave, but never less.
+-constexpr CGFloat kTabBarMinimumWidth = 200;
+-
+-NSImage* ToolbarSymbol(NSString* name, NSString* description) {
+-  NSImage* const image = [NSImage imageWithSystemSymbolName:name
+-                                   accessibilityDescription:description];
+-  NSImageSymbolConfiguration* const configuration = [NSImageSymbolConfiguration
++NSString* const kGalliumExtensionItemPrefix = @"GalliumExtension.";
++NSString* const kBackTooltip = @"Show the previous page";
++NSString* const kForwardTooltip = @"Show the next page";
++
++constexpr CGFloat kSymbolPointSize = 13.0;
++constexpr CGFloat kTabBarMinimumWidth = 200.0;
++constexpr CGFloat kSeparateFieldMinWidth = 280.0;
++constexpr CGFloat kSeparateFieldMaxWidth = 540.0;
++constexpr CGFloat kSeparateFieldHeight = 36.0;
++constexpr NSTimeInterval kLongPressDelay = 0.28;
++
++NSImage* ToolbarSymbol(NSString* name,
++                       NSString* description,
++                       NSColor* _Nullable tintColor = nil) {
++  NSImage* image = [NSImage imageWithSystemSymbolName:name
++                             accessibilityDescription:description];
++  NSImageSymbolConfiguration* config = [NSImageSymbolConfiguration
+       configurationWithPointSize:kSymbolPointSize
+                           weight:NSFontWeightMedium
+                            scale:NSImageSymbolScaleLarge];
+-  return [image imageWithSymbolConfiguration:configuration];
++  if (tintColor) {
++    config = [config
++        configurationByApplyingConfiguration:
++            [NSImageSymbolConfiguration
++                configurationWithHierarchicalColor:tintColor]];
++  }
++  return [image imageWithSymbolConfiguration:config];
++}
++
++BOOL ViewMatchesTooltip(NSView* view, NSString* tooltip) {
++  for (NSView* cur = view; cur; cur = cur.superview) {
++    if ([cur.toolTip isEqualToString:tooltip]) {
++      return YES;
++    }
++  }
++  return NO;
+ }
+ 
+ }  // namespace
+ 
+-// Holds the tab bar in its toolbar item, and lets it grow with the toolbar.
+-// Like the toolbar around it, the space that the tab bar leaves around its
+-// tabs moves the window.
++// Holds the compact tab bar inside its flexible NSToolbar item.
+ @interface GalliumTabBarContainerView : NSView
+ @property(nonatomic, strong) GalliumTabBarView* tabBarView;
+ @end
+@@ -61,7 +93,6 @@ NSImage* ToolbarSymbol(NSString* name, N
+     self.translatesAutoresizingMaskIntoConstraints = NO;
+     tabBarView.translatesAutoresizingMaskIntoConstraints = NO;
+     [self addSubview:tabBarView];
+-    // The toolbar gives the item the space that the other items leave.
+     [self setContentHuggingPriority:1
+                      forOrientation:NSLayoutConstraintOrientationHorizontal];
+     [NSLayoutConstraint activateConstraints:@[
+@@ -79,53 +110,405 @@ NSImage* ToolbarSymbol(NSString* name, N
+ 
+ @end
+ 
++// Centered Smart Search container shown when Separate Tab Bar mode is enabled.
++@interface GalliumLocationFieldContainerView : NSView
++@end
++
++@implementation GalliumLocationFieldContainerView
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  self = [super initWithFrame:NSMakeRect(0, 0, kSeparateFieldMaxWidth,
++                                         kSeparateFieldHeight)];
++  if (!self) {
++    return nil;
++  }
++  self.translatesAutoresizingMaskIntoConstraints = NO;
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = kSeparateFieldHeight / 2.0;
++  self.layer.masksToBounds = NO;
++  [self updateSurfaceColors];
++
++  [self setContentHuggingPriority:NSLayoutPriorityDefaultLow
++                   forOrientation:NSLayoutConstraintOrientationHorizontal];
++  [self setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
++                                   forOrientation:NSLayoutConstraintOrientationHorizontal];
++  [NSLayoutConstraint activateConstraints:@[
++    [self.heightAnchor constraintEqualToConstant:kSeparateFieldHeight],
++    [self.widthAnchor constraintGreaterThanOrEqualToConstant:kSeparateFieldMinWidth],
++    [self.widthAnchor constraintLessThanOrEqualToConstant:kSeparateFieldMaxWidth],
++  ]];
++  return self;
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self updateSurfaceColors];
++}
++
++- (void)updateSurfaceColors {
++  const BOOL dark =
++      self.effectiveAppearance.name == NSAppearanceNameDarkAqua ||
++      self.effectiveAppearance.name == NSAppearanceNameVibrantDark;
++  self.layer.backgroundColor =
++      (dark ? [[NSColor whiteColor] colorWithAlphaComponent:0.10]
++            : [[NSColor whiteColor] colorWithAlphaComponent:0.86])
++          .CGColor;
++  self.layer.borderWidth = 0.5;
++  self.layer.borderColor =
++      [[NSColor labelColor] colorWithAlphaComponent:dark ? 0.16 : 0.10].CGColor;
++}
++
++@end
++
++// Subtle "Private" pill badge shown in Private Browsing windows.
++@interface GalliumPrivateBadgeView : NSView
++@end
++
++@implementation GalliumPrivateBadgeView
++
++- (instancetype)init {
++  self = [super initWithFrame:NSMakeRect(0, 0, 62, 22)];
++  if (!self) {
++    return nil;
++  }
++  self.translatesAutoresizingMaskIntoConstraints = NO;
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = 11.0;
++  self.layer.backgroundColor =
++      [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor;
++
++  NSTextField* label = [NSTextField labelWithString:@"Private"];
++  label.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
++  label.textColor = [[NSColor whiteColor] colorWithAlphaComponent:0.86];
++  label.alignment = NSTextAlignmentCenter;
++  label.translatesAutoresizingMaskIntoConstraints = NO;
++  [self addSubview:label];
++
++  [NSLayoutConstraint activateConstraints:@[
++    [self.heightAnchor constraintEqualToConstant:22],
++    [self.widthAnchor constraintEqualToConstant:58],
++    [label.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
++    [label.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
++  ]];
++  return self;
++}
++
++@end
++
++// Downloads toolbar button drawing a Safari-style circular progress ring.
++@interface GalliumDownloadsToolbarButton : NSButton
++@property(nonatomic) double progress;  // <0 = no ring, 0..1 = determinate arc
++@end
++
++@implementation GalliumDownloadsToolbarButton {
++  CAShapeLayer* __strong _trackLayer;
++  CAShapeLayer* __strong _progressLayer;
++}
++
++@synthesize progress = _progress;
++
++- (instancetype)initWithTarget:(id)target action:(SEL)action {
++  self = [super initWithFrame:NSMakeRect(0, 0, 28, 28)];
++  if (!self) {
++    return nil;
++  }
++  _progress = -1.0;
++  self.bordered = NO;
++  self.buttonType = NSButtonTypeMomentaryChange;
++  self.imagePosition = NSImageOnly;
++  self.focusRingType = NSFocusRingTypeNone;
++  self.target = target;
++  self.action = action;
++  self.image = ToolbarSymbol(@"arrow.down.circle", @"Downloads");
++  self.wantsLayer = YES;
++
++  _trackLayer = [CAShapeLayer layer];
++  _trackLayer.fillColor = NSColor.clearColor.CGColor;
++  _trackLayer.lineWidth = 1.75;
++  _trackLayer.hidden = YES;
++  [self.layer addSublayer:_trackLayer];
++
++  _progressLayer = [CAShapeLayer layer];
++  _progressLayer.fillColor = NSColor.clearColor.CGColor;
++  _progressLayer.lineWidth = 1.75;
++  _progressLayer.lineCap = kCALineCapRound;
++  _progressLayer.hidden = YES;
++  [self.layer addSublayer:_progressLayer];
++
++  [self updateRingPaths];
++  return self;
++}
++
++- (void)setProgress:(double)progress {
++  _progress = progress;
++  const BOOL showRing = progress >= 0.0;
++  _trackLayer.hidden = !showRing;
++  _progressLayer.hidden = !showRing;
++  if (showRing) {
++    _progressLayer.strokeEnd = std::clamp(progress, 0.02, 1.0);
++    NSImageSymbolConfiguration* innerConfig = [NSImageSymbolConfiguration
++        configurationWithPointSize:9.5
++                            weight:NSFontWeightBold
++                             scale:NSImageSymbolScaleMedium];
++    innerConfig = [innerConfig
++        configurationByApplyingConfiguration:
++            [NSImageSymbolConfiguration
++                configurationWithHierarchicalColor:[NSColor controlAccentColor]]];
++    self.image = [[NSImage imageWithSystemSymbolName:@"arrow.down"
++                            accessibilityDescription:@"Downloads"]
++        imageWithSymbolConfiguration:innerConfig];
++  } else {
++    self.image = ToolbarSymbol(@"arrow.down.circle", @"Downloads");
++  }
++}
++
++- (void)layout {
++  [super layout];
++  [self updateRingPaths];
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  _trackLayer.strokeColor =
++      [[NSColor labelColor] colorWithAlphaComponent:0.15].CGColor;
++  _progressLayer.strokeColor = [NSColor controlAccentColor].CGColor;
++}
++
++- (void)updateRingPaths {
++  const NSRect b = self.bounds;
++  const CGFloat radius = 8.5;
++  const CGPoint center = NSMakePoint(NSMidX(b), NSMidY(b));
++  CGMutablePathRef path = CGPathCreateMutable();
++  // Clockwise from 12 o'clock.
++  CGPathAddArc(path, nullptr, center.x, center.y, radius, M_PI_2,
++               M_PI_2 - 2.0 * M_PI, true);
++  _trackLayer.path = path;
++  _progressLayer.path = path;
++  CGPathRelease(path);
++  [self viewDidChangeEffectiveAppearance];
++}
++
++@end
++
++// Pinned extension button supporting click and right-click context menus.
++@interface GalliumExtensionToolbarButton : NSButton
++@property(nonatomic, copy) NSString* actionId;
++@property(nonatomic, copy) NSMenu* _Nullable (^contextMenuProvider)(NSString*);
++@end
++
++@implementation GalliumExtensionToolbarButton
++
++@synthesize actionId = _actionId;
++@synthesize contextMenuProvider = _contextMenuProvider;
++
++- (NSMenu*)menuForEvent:(NSEvent*)event {
++  return _contextMenuProvider ? _contextMenuProvider(_actionId) : nil;
++}
++
++@end
++
+ @interface GalliumBrowserToolbarController () <
+     NSSharingServicePickerToolbarItemDelegate>
+ @end
+ 
+ @implementation GalliumBrowserToolbarController {
+-  NSToolbar* _toolbar;
++  NSToolbar* _compactToolbar;
++  NSToolbar* _separateToolbar;
+   GalliumTabBarView* _tabBarView;
++  GalliumLocationFieldContainerView* _separateFieldContainerView;
+   id<GalliumBrowserToolbarDelegate> __weak _delegate;
+   NSWindow* __weak _window;
++
+   NSToolbarItemGroup* _backForwardItem;
+   NSToolbarItem* _backItem;
+   NSToolbarItem* _forwardItem;
++  NSToolbarItem* _sidebarItem;
++
++  GalliumDownloadsToolbarButton* _downloadsButton;
++  GalliumExtensionToolbarButton* _extensionsButton;
++  NSMutableDictionary<NSString*, GalliumExtensionToolbarButton*>*
++      _extensionButtons;
++  NSMutableDictionary<NSString*, GalliumExtensionEntry*>* _pinnedEntries;
++  NSArray<NSString*>* _pinnedIds;
++
+   BOOL _canGoBack;
+   BOOL _canGoForward;
++  BOOL _sidebarOpen;
++  BOOL _separateTabBarMode;
++  BOOL _privateBrowsing;
++  BOOL _downloadsVisible;
++  double _downloadsProgress;
++  BOOL _downloadsAutoInserted;
++  BOOL _extensionsAutoInserted;
++
++  id _historyMonitor;
++  NSTimer* _longPressTimer;
++  BOOL _consumedLongPress;
+ }
+ 
+-@synthesize toolbar = _toolbar;
+ @synthesize tabBarView = _tabBarView;
+ 
++- (nullable NSView*)separateFieldContainerView {
++  return _separateFieldContainerView;
++}
++
+ - (instancetype)initWithTabBarView:(GalliumTabBarView*)tabBarView
+                           delegate:(id<GalliumBrowserToolbarDelegate>)delegate {
+   if ((self = [super init])) {
+     _tabBarView = tabBarView;
+     _delegate = delegate;
+-    _toolbar = [[NSToolbar alloc] initWithIdentifier:@"GalliumBrowserToolbar-v1"];
+-    _toolbar.delegate = self;
+-    _toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+-    _toolbar.allowsUserCustomization = YES;
+-    _toolbar.autosavesConfiguration = YES;
++    _extensionButtons = [NSMutableDictionary dictionary];
++    _pinnedEntries = [NSMutableDictionary dictionary];
++    _pinnedIds = @[];
++    _downloadsProgress = -1.0;
++
++    _separateFieldContainerView =
++        [[GalliumLocationFieldContainerView alloc] initWithFrame:NSZeroRect];
++
++    _compactToolbar =
++        [[NSToolbar alloc] initWithIdentifier:@"GalliumBrowserToolbar-Compact-v1"];
++    _compactToolbar.delegate = self;
++    _compactToolbar.displayMode = NSToolbarDisplayModeIconOnly;
++    _compactToolbar.allowsUserCustomization = YES;
++    _compactToolbar.autosavesConfiguration = YES;
++
++    _separateToolbar =
++        [[NSToolbar alloc] initWithIdentifier:@"GalliumBrowserToolbar-Separate-v1"];
++    _separateToolbar.delegate = self;
++    _separateToolbar.displayMode = NSToolbarDisplayModeIconOnly;
++    _separateToolbar.allowsUserCustomization = YES;
++    _separateToolbar.autosavesConfiguration = YES;
++    if (@available(macOS 13, *)) {
++      _separateToolbar.centeredItemIdentifiers =
++          [NSSet setWithObject:kGalliumLocationFieldToolbarItemIdentifier];
++    }
+   }
+   return self;
+ }
+ 
++- (void)dealloc {
++  [self removeHistoryMonitor];
++}
++
++- (NSToolbar*)toolbar {
++  return _separateTabBarMode ? _separateToolbar : _compactToolbar;
++}
++
+ - (void)installInWindow:(NSWindow*)window {
+   _window = window;
+   window.titleVisibility = NSWindowTitleHidden;
+   window.toolbarStyle = NSWindowToolbarStyleUnified;
+-  window.toolbar = _toolbar;
++  window.toolbar = self.toolbar;
++  [self installHistoryMonitor];
++  [self syncDynamicItemsInToolbar:self.toolbar];
+ }
+ 
+ - (void)uninstall {
+-  if (_window.toolbar == _toolbar) {
++  [self removeHistoryMonitor];
++  if (_window.toolbar == _compactToolbar ||
++      _window.toolbar == _separateToolbar) {
+     _window.toolbar = nil;
+   }
+   _window = nil;
+ }
+ 
++- (void)installHistoryMonitor {
++  if (_historyMonitor) {
++    return;
++  }
++  __weak GalliumBrowserToolbarController* weakSelf = self;
++  const NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
++                           NSEventMaskRightMouseDown |
++                           NSEventMaskLeftMouseDragged;
++  _historyMonitor = [NSEvent
++      addLocalMonitorForEventsMatchingMask:mask
++                                   handler:^NSEvent*(NSEvent* event) {
++                                     GalliumBrowserToolbarController* strongSelf =
++                                         weakSelf;
++                                     return strongSelf
++                                                ? [strongSelf handleToolbarEvent:event]
++                                                : event;
++                                   }];
++}
++
++- (void)removeHistoryMonitor {
++  [_longPressTimer invalidate];
++  _longPressTimer = nil;
++  if (_historyMonitor) {
++    [NSEvent removeMonitor:_historyMonitor];
++    _historyMonitor = nil;
++  }
++}
++
++- (NSEvent*)handleToolbarEvent:(NSEvent*)event {
++  if (!_window || event.window != _window) {
++    return event;
++  }
++  if (event.type == NSEventTypeLeftMouseUp ||
++      event.type == NSEventTypeLeftMouseDragged) {
++    if (event.type == NSEventTypeLeftMouseUp && _longPressTimer) {
++      [_longPressTimer invalidate];
++      _longPressTimer = nil;
++    }
++    if (event.type == NSEventTypeLeftMouseUp && _consumedLongPress) {
++      _consumedLongPress = NO;
++      return nil;
++    }
++    return event;
++  }
++
++  NSView* const hit =
++      [_window.contentView.superview hitTest:event.locationInWindow];
++  if (!hit) {
++    return event;
++  }
++  const BOOL isBack = _canGoBack && ViewMatchesTooltip(hit, kBackTooltip);
++  const BOOL isForward =
++      !isBack && _canGoForward && ViewMatchesTooltip(hit, kForwardTooltip);
++  if (!isBack && !isForward) {
++    return event;
++  }
++
++  if (event.type == NSEventTypeRightMouseDown) {
++    [self showHistoryMenuIsBack:isBack fromView:hit];
++    return nil;
++  }
++
++  if (event.type == NSEventTypeLeftMouseDown) {
++    _consumedLongPress = NO;
++    [_longPressTimer invalidate];
++    __weak GalliumBrowserToolbarController* weakSelf = self;
++    __weak NSView* weakHit = hit;
++    _longPressTimer = [NSTimer
++        scheduledTimerWithTimeInterval:kLongPressDelay
++                               repeats:NO
++                                 block:^(NSTimer* timer) {
++                                   GalliumBrowserToolbarController* strongSelf =
++                                       weakSelf;
++                                   NSView* strongHit = weakHit;
++                                   if (!strongSelf || !strongHit) {
++                                     return;
++                                   }
++                                   strongSelf->_longPressTimer = nil;
++                                   strongSelf->_consumedLongPress = YES;
++                                   [strongSelf showHistoryMenuIsBack:isBack
++                                                            fromView:strongHit];
++                                 }];
++  }
++  return event;
++}
++
++- (void)showHistoryMenuIsBack:(BOOL)isBack fromView:(NSView*)view {
++  NSMenu* const menu = isBack ? [_delegate browserToolbarBackMenu]
++                              : [_delegate browserToolbarForwardMenu];
++  if (!menu) {
++    return;
++  }
++  [menu popUpMenuPositioningItem:nil
++                      atLocation:NSMakePoint(0.0, -4.0)
++                          inView:view];
++}
++
+ - (BOOL)canGoBack {
+   return _canGoBack;
+ }
+@@ -153,15 +536,225 @@ NSImage* ToolbarSymbol(NSString* name, N
+   }
+ }
+ 
++- (BOOL)sidebarOpen {
++  return _sidebarOpen;
++}
++
++- (void)setSidebarOpen:(BOOL)sidebarOpen {
++  if (_sidebarOpen == sidebarOpen) {
++    return;
++  }
++  _sidebarOpen = sidebarOpen;
++  [self updateSidebarButton];
++}
++
++- (void)updateSidebarButton {
++  if (!_sidebarItem) {
++    return;
++  }
++  _sidebarItem.toolTip = _sidebarOpen ? @"Hide sidebar" : @"Show sidebar";
++  _sidebarItem.image = ToolbarSymbol(
++      @"sidebar.left", @"Sidebar",
++      _sidebarOpen ? [NSColor controlAccentColor] : nil);
++}
++
++- (BOOL)separateTabBarMode {
++  return _separateTabBarMode;
++}
++
++- (void)setSeparateTabBarMode:(BOOL)separateTabBarMode {
++  if (_separateTabBarMode == separateTabBarMode) {
++    return;
++  }
++  _separateTabBarMode = separateTabBarMode;
++  if (_window) {
++    _window.toolbar = self.toolbar;
++    [self syncDynamicItemsInToolbar:self.toolbar];
++  }
++}
++
++- (BOOL)privateBrowsing {
++  return _privateBrowsing;
++}
++
++- (void)setPrivateBrowsing:(BOOL)privateBrowsing {
++  if (_privateBrowsing == privateBrowsing) {
++    return;
++  }
++  _privateBrowsing = privateBrowsing;
++  if (_window) {
++    [self syncDynamicItemsInToolbar:self.toolbar];
++  }
++}
++
++- (BOOL)downloadsVisible {
++  return _downloadsVisible;
++}
++
++- (void)setDownloadsVisible:(BOOL)downloadsVisible {
++  if (_downloadsVisible == downloadsVisible) {
++    return;
++  }
++  _downloadsVisible = downloadsVisible;
++  if (_window) {
++    [self syncDynamicItemsInToolbar:self.toolbar];
++  }
++}
++
++- (double)downloadsProgress {
++  return _downloadsProgress;
++}
++
++- (void)setDownloadsProgress:(double)downloadsProgress {
++  _downloadsProgress = downloadsProgress;
++  _downloadsButton.progress = downloadsProgress;
++}
++
++- (void)setPinnedExtensions:(NSArray<GalliumExtensionEntry*>*)extensions {
++  NSMutableArray<NSString*>* newPinnedIds = [NSMutableArray array];
++  BOOL hasUnpinned = NO;
++  [_pinnedEntries removeAllObjects];
++
++  for (GalliumExtensionEntry* entry in extensions) {
++    if (entry.pinned) {
++      [newPinnedIds addObject:entry.actionId];
++      _pinnedEntries[entry.actionId] = entry;
++      GalliumExtensionToolbarButton* btn = _extensionButtons[entry.actionId];
++      if (btn) {
++        btn.image = entry.icon ?: ToolbarSymbol(@"puzzlepiece.extension", entry.title);
++        btn.toolTip = entry.tooltip ?: entry.title;
++        btn.enabled = entry.enabled;
++      }
++    } else {
++      hasUnpinned = YES;
++    }
++  }
++
++  _pinnedIds = [newPinnedIds copy];
++  _extensionsAutoInserted = hasUnpinned;
++  if (_window) {
++    [self syncDynamicItemsInToolbar:self.toolbar];
++  }
++}
++
++- (void)ensureItem:(NSToolbarItemIdentifier)identifier
++         inToolbar:(NSToolbar*)toolbar
++            before:(NSArray<NSToolbarItemIdentifier>*)anchors {
++  for (NSToolbarItem* item in toolbar.items) {
++    if ([item.itemIdentifier isEqualToString:identifier]) {
++      return;
++    }
++  }
++  NSInteger insertIndex = toolbar.items.count;
++  for (NSUInteger i = 0; i < toolbar.items.count; ++i) {
++    if ([anchors containsObject:toolbar.items[i].itemIdentifier]) {
++      insertIndex = i;
++      break;
++    }
++  }
++  [toolbar insertItemWithItemIdentifier:identifier atIndex:insertIndex];
++}
++
++- (void)removeItem:(NSToolbarItemIdentifier)identifier
++         fromToolbar:(NSToolbar*)toolbar {
++  for (NSInteger i = (NSInteger)toolbar.items.count - 1; i >= 0; --i) {
++    if ([toolbar.items[i].itemIdentifier isEqualToString:identifier]) {
++      [toolbar removeItemAtIndex:i];
++    }
++  }
++}
++
++- (void)syncDynamicItemsInToolbar:(NSToolbar*)toolbar {
++  // Remove stale pinned extension items.
++  for (NSInteger i = (NSInteger)toolbar.items.count - 1; i >= 0; --i) {
++    NSToolbarItemIdentifier ident = toolbar.items[i].itemIdentifier;
++    if ([ident hasPrefix:kGalliumExtensionItemPrefix]) {
++      NSString* actionId =
++          [ident substringFromIndex:kGalliumExtensionItemPrefix.length];
++      if (![_pinnedEntries objectForKey:actionId]) {
++        [toolbar removeItemAtIndex:i];
++      }
++    }
++  }
++
++  NSArray<NSToolbarItemIdentifier>* rightAnchors = @[
++    kGalliumExtensionsToolbarItemIdentifier,
++    kGalliumDownloadsToolbarItemIdentifier,
++    kGalliumShareToolbarItemIdentifier,
++    kGalliumNewTabToolbarItemIdentifier,
++    kGalliumTabOverviewToolbarItemIdentifier,
++  ];
++  for (NSString* actionId in _pinnedIds) {
++    NSToolbarItemIdentifier ident =
++        [kGalliumExtensionItemPrefix stringByAppendingString:actionId];
++    [self ensureItem:ident inToolbar:toolbar before:rightAnchors];
++  }
++
++  if (_extensionsAutoInserted) {
++    [self ensureItem:kGalliumExtensionsToolbarItemIdentifier
++           inToolbar:toolbar
++              before:@[
++                kGalliumDownloadsToolbarItemIdentifier,
++                kGalliumShareToolbarItemIdentifier,
++                kGalliumNewTabToolbarItemIdentifier,
++              ]];
++  } else {
++    [self removeItem:kGalliumExtensionsToolbarItemIdentifier
++         fromToolbar:toolbar];
++  }
++
++  if (_downloadsVisible) {
++    _downloadsAutoInserted = YES;
++    [self ensureItem:kGalliumDownloadsToolbarItemIdentifier
++           inToolbar:toolbar
++              before:@[
++                kGalliumShareToolbarItemIdentifier,
++                kGalliumNewTabToolbarItemIdentifier,
++              ]];
++  } else if (_downloadsAutoInserted) {
++    _downloadsAutoInserted = NO;
++    [self removeItem:kGalliumDownloadsToolbarItemIdentifier
++         fromToolbar:toolbar];
++  }
++
++  if (_privateBrowsing) {
++    [self ensureItem:kGalliumPrivateBadgeToolbarItemIdentifier
++           inToolbar:toolbar
++              before:@[
++                kGalliumBackForwardToolbarItemIdentifier,
++                kGalliumTabBarToolbarItemIdentifier,
++                kGalliumLocationFieldToolbarItemIdentifier,
++              ]];
++  } else {
++    [self removeItem:kGalliumPrivateBadgeToolbarItemIdentifier
++         fromToolbar:toolbar];
++  }
++}
++
+ - (NSView*)viewForItemIdentifier:(NSToolbarItemIdentifier)identifier {
+-  for (NSToolbarItem* item in _toolbar.items) {
++  for (NSToolbarItem* item in self.toolbar.items) {
+     if ([item.itemIdentifier isEqualToString:identifier]) {
++      if ([identifier isEqualToString:kGalliumDownloadsToolbarItemIdentifier]) {
++        return _downloadsButton;
++      }
++      if ([identifier isEqualToString:kGalliumExtensionsToolbarItemIdentifier]) {
++        return _extensionsButton;
++      }
+       return item.view;
+     }
+   }
+   return nil;
+ }
+ 
++- (nullable NSView*)viewForExtensionIdentifier:(NSString*)actionId {
++  GalliumExtensionToolbarButton* btn = _extensionButtons[actionId];
++  return btn.window ? btn : nil;
++}
++
++- (void)runCustomizationPalette:(nullable id)sender {
++  [self.toolbar runCustomizationPalette:sender];
++}
++
+ #pragma mark - Actions
+ 
+ - (void)toggleSidebar:(id)sender {
+@@ -184,10 +777,43 @@ NSImage* ToolbarSymbol(NSString* name, N
+   [_delegate browserToolbarShowTabOverview:sender];
+ }
+ 
++- (void)toggleDownloads:(id)sender {
++  NSView* anchor = _downloadsButton ?: [self viewForItemIdentifier:kGalliumDownloadsToolbarItemIdentifier];
++  if (anchor) {
++    [_delegate browserToolbarToggleDownloads:anchor];
++  }
++}
++
++- (void)toggleExtensions:(id)sender {
++  NSView* anchor = _extensionsButton ?: [self viewForItemIdentifier:kGalliumExtensionsToolbarItemIdentifier];
++  if (anchor) {
++    [_delegate browserToolbarToggleExtensions:anchor];
++  }
++}
++
++- (void)activateExtension:(GalliumExtensionToolbarButton*)sender {
++  if (sender.actionId) {
++    [_delegate browserToolbarActivateExtension:sender.actionId
++                                    anchorView:sender];
++  }
++}
++
+ #pragma mark - NSToolbarDelegate
+ 
+ - (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:
+     (NSToolbar*)toolbar {
++  if (toolbar == _separateToolbar) {
++    return @[
++      kGalliumSidebarToolbarItemIdentifier,
++      kGalliumBackForwardToolbarItemIdentifier,
++      NSToolbarFlexibleSpaceItemIdentifier,
++      kGalliumLocationFieldToolbarItemIdentifier,
++      NSToolbarFlexibleSpaceItemIdentifier,
++      kGalliumShareToolbarItemIdentifier,
++      kGalliumNewTabToolbarItemIdentifier,
++      kGalliumTabOverviewToolbarItemIdentifier,
++    ];
++  }
+   return @[
+     kGalliumSidebarToolbarItemIdentifier,
+     kGalliumBackForwardToolbarItemIdentifier,
+@@ -200,16 +826,24 @@ NSImage* ToolbarSymbol(NSString* name, N
+ 
+ - (NSArray<NSToolbarItemIdentifier>*)toolbarAllowedItemIdentifiers:
+     (NSToolbar*)toolbar {
+-  return @[
++  NSMutableArray<NSToolbarItemIdentifier>* allowed = [NSMutableArray arrayWithArray:@[
+     kGalliumSidebarToolbarItemIdentifier,
+     kGalliumBackForwardToolbarItemIdentifier,
+-    kGalliumTabBarToolbarItemIdentifier,
++    (toolbar == _separateToolbar ? kGalliumLocationFieldToolbarItemIdentifier
++                                 : kGalliumTabBarToolbarItemIdentifier),
++    kGalliumDownloadsToolbarItemIdentifier,
++    kGalliumExtensionsToolbarItemIdentifier,
++    kGalliumPrivateBadgeToolbarItemIdentifier,
+     kGalliumShareToolbarItemIdentifier,
+     kGalliumNewTabToolbarItemIdentifier,
+     kGalliumTabOverviewToolbarItemIdentifier,
+     NSToolbarSpaceItemIdentifier,
+     NSToolbarFlexibleSpaceItemIdentifier,
+-  ];
++  ]];
++  for (NSString* actionId in _pinnedIds) {
++    [allowed addObject:[kGalliumExtensionItemPrefix stringByAppendingString:actionId]];
++  }
++  return allowed;
+ }
+ 
+ - (NSToolbarItem*)buttonItemWithIdentifier:(NSToolbarItemIdentifier)identifier
+@@ -233,21 +867,23 @@ NSImage* ToolbarSymbol(NSString* name, N
+         itemForItemIdentifier:(NSToolbarItemIdentifier)identifier
+     willBeInsertedIntoToolbar:(BOOL)flag {
+   if ([identifier isEqualToString:kGalliumSidebarToolbarItemIdentifier]) {
+-    return [self buttonItemWithIdentifier:identifier
+-                                    label:@"Sidebar"
+-                                  toolTip:@"Show sidebar"
+-                                   symbol:@"sidebar.left"
+-                                   action:@selector(toggleSidebar:)];
++    _sidebarItem = [self buttonItemWithIdentifier:identifier
++                                            label:@"Sidebar"
++                                          toolTip:@"Show sidebar"
++                                           symbol:@"sidebar.left"
++                                           action:@selector(toggleSidebar:)];
++    [self updateSidebarButton];
++    return _sidebarItem;
+   }
+   if ([identifier isEqualToString:kGalliumBackForwardToolbarItemIdentifier]) {
+     _backItem = [self buttonItemWithIdentifier:kBackToolbarItemIdentifier
+                                          label:@"Go back"
+-                                       toolTip:@"Show the previous page"
++                                       toolTip:kBackTooltip
+                                         symbol:@"chevron.backward"
+                                         action:@selector(goBack:)];
+     _forwardItem = [self buttonItemWithIdentifier:kForwardToolbarItemIdentifier
+                                             label:@"Go forward"
+-                                          toolTip:@"Show the next page"
++                                          toolTip:kForwardTooltip
+                                            symbol:@"chevron.forward"
+                                            action:@selector(goForward:)];
+     _backForwardItem =
+@@ -271,13 +907,111 @@ NSImage* ToolbarSymbol(NSString* name, N
+     item.visibilityPriority = NSToolbarItemVisibilityPriorityUser;
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-    // Like Safari's tab bar, the item takes all the space that the other
+-    // items leave.
+     item.minSize = NSMakeSize(kTabBarMinimumWidth, 36);
+     item.maxSize = NSMakeSize(100000, 36);
+ #pragma clang diagnostic pop
+     return item;
+   }
++  if ([identifier isEqualToString:kGalliumLocationFieldToolbarItemIdentifier]) {
++    NSToolbarItem* const item =
++        [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
++    item.label = @"Smart Search Field";
++    item.paletteLabel = @"Smart Search Field";
++    item.view = _separateFieldContainerView;
++    item.bordered = NO;
++    item.visibilityPriority = NSToolbarItemVisibilityPriorityUser;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    item.minSize = NSMakeSize(kSeparateFieldMinWidth, kSeparateFieldHeight);
++    item.maxSize = NSMakeSize(kSeparateFieldMaxWidth, kSeparateFieldHeight);
++#pragma clang diagnostic pop
++    return item;
++  }
++  if ([identifier isEqualToString:kGalliumDownloadsToolbarItemIdentifier]) {
++    if (!_downloadsButton) {
++      _downloadsButton = [[GalliumDownloadsToolbarButton alloc]
++          initWithTarget:self
++                  action:@selector(toggleDownloads:)];
++      _downloadsButton.progress = _downloadsProgress;
++    }
++    NSToolbarItem* const item =
++        [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
++    item.label = @"Downloads";
++    item.paletteLabel = @"Downloads";
++    item.toolTip = @"Show downloads";
++    item.view = _downloadsButton;
++    item.bordered = YES;
++    return item;
++  }
++  if ([identifier isEqualToString:kGalliumExtensionsToolbarItemIdentifier]) {
++    if (!_extensionsButton) {
++      _extensionsButton = [GalliumExtensionToolbarButton
++          buttonWithImage:ToolbarSymbol(@"puzzlepiece.extension", @"Extensions")
++                   target:self
++                   action:@selector(toggleExtensions:)];
++      _extensionsButton.frame = NSMakeRect(0, 0, 28, 28);
++      _extensionsButton.bordered = NO;
++      _extensionsButton.focusRingType = NSFocusRingTypeNone;
++    }
++    NSToolbarItem* const item =
++        [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
++    item.label = @"Extensions";
++    item.paletteLabel = @"Extensions";
++    item.toolTip = @"Extensions";
++    item.view = _extensionsButton;
++    item.bordered = YES;
++    return item;
++  }
++  if ([identifier isEqualToString:kGalliumPrivateBadgeToolbarItemIdentifier]) {
++    NSToolbarItem* const item =
++        [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
++    item.label = @"Private Browsing";
++    item.paletteLabel = @"Private Browsing";
++    item.view = [[GalliumPrivateBadgeView alloc] init];
++    item.bordered = NO;
++    return item;
++  }
++  if ([identifier hasPrefix:kGalliumExtensionItemPrefix]) {
++    NSString* actionId =
++        [identifier substringFromIndex:kGalliumExtensionItemPrefix.length];
++    GalliumExtensionEntry* entry = _pinnedEntries[actionId];
++    GalliumExtensionToolbarButton* btn = _extensionButtons[actionId];
++    if (!btn) {
++      btn = [GalliumExtensionToolbarButton
++          buttonWithImage:(entry.icon ?: ToolbarSymbol(@"puzzlepiece.extension",
++                                                       entry.title ?: @"Extension"))
++                   target:self
++                   action:@selector(activateExtension:)];
++      btn.frame = NSMakeRect(0, 0, 28, 28);
++      btn.bordered = NO;
++      btn.focusRingType = NSFocusRingTypeNone;
++      btn.imageScaling = NSImageScaleProportionallyDown;
++      btn.actionId = actionId;
++      __weak GalliumBrowserToolbarController* weakSelf = self;
++      btn.contextMenuProvider = ^NSMenu*(NSString* extId) {
++        GalliumBrowserToolbarController* strongSelf = weakSelf;
++        return strongSelf
++                   ? [strongSelf->_delegate
++                         browserToolbarContextMenuForExtension:extId]
++                   : nil;
++      };
++      _extensionButtons[actionId] = btn;
++    }
++    if (entry) {
++      btn.image = entry.icon ?: ToolbarSymbol(@"puzzlepiece.extension",
++                                              entry.title ?: @"Extension");
++      btn.toolTip = entry.tooltip ?: entry.title;
++      btn.enabled = entry.enabled;
++    }
++    NSToolbarItem* const item =
++        [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
++    item.label = entry.title ?: @"Extension";
++    item.paletteLabel = entry.title ?: @"Extension";
++    item.toolTip = entry.tooltip ?: entry.title;
++    item.view = btn;
++    item.bordered = YES;
++    return item;
++  }
+   if ([identifier isEqualToString:kGalliumShareToolbarItemIdentifier]) {
+     NSSharingServicePickerToolbarItem* const item =
+         [[NSSharingServicePickerToolbarItem alloc]
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/downloads_popover.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COCOA_GALLIUM_DOWNLOADS_POPOVER_H_
++#define CHROME_BROWSER_UI_COCOA_GALLIUM_DOWNLOADS_POPOVER_H_
++
++#import <AppKit/AppKit.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++// Snapshot of one Chromium download item rendered inside GalliumDownloadsPopover.
++@interface GalliumDownloadEntry : NSObject
++
++@property(nonatomic, copy) NSString* identifier;
++@property(nonatomic, copy) NSString* filename;
++@property(nonatomic, copy) NSString* statusText;
++// Progress in [0.0, 1.0], or < 0.0 when indeterminate.
++@property(nonatomic) double progress;
++@property(nonatomic) BOOL inProgress;
++@property(nonatomic) BOOL completed;
++@property(nonatomic) BOOL failed;
++@property(nonatomic) BOOL canShowInFinder;
++@property(nonatomic, strong, nullable) NSImage* icon;
++
++@end
++
++@protocol GalliumDownloadsPopoverDelegate <NSObject>
++
++- (void)downloadsPopover:(id)popover openEntry:(GalliumDownloadEntry*)entry;
++- (void)downloadsPopover:(id)popover
++       showInFinderEntry:(GalliumDownloadEntry*)entry;
++- (void)downloadsPopover:(id)popover
++      cancelOrRetryEntry:(GalliumDownloadEntry*)entry;
++- (void)downloadsPopoverClearAll:(id)popover;
++- (void)downloadsPopoverShowAll:(id)popover;
++
++@end
++
++// Native Safari-style Downloads popover anchored under the Downloads toolbar
++// item.
++@interface GalliumDownloadsPopover : NSObject
++
++- (instancetype)initWithDelegate:(id<GalliumDownloadsPopoverDelegate>)delegate
++    NS_DESIGNATED_INITIALIZER;
++- (instancetype)init NS_UNAVAILABLE;
++
++@property(nonatomic, readonly, getter=isShown) BOOL shown;
++
++- (void)updateEntries:(NSArray<GalliumDownloadEntry*>*)entries;
++- (void)showRelativeToView:(NSView*)anchorView;
++- (void)close;
++
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif  // CHROME_BROWSER_UI_COCOA_GALLIUM_DOWNLOADS_POPOVER_H_
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/downloads_popover.mm
+@@ -0,0 +1,387 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/cocoa/gallium/downloads_popover.h"
++
++namespace {
++
++constexpr CGFloat kPopoverWidth = 328.0;
++constexpr CGFloat kHeaderHeight = 38.0;
++constexpr CGFloat kRowHeight = 56.0;
++constexpr CGFloat kMaxListHeight = 336.0;
++constexpr CGFloat kEmptyHeight = 88.0;
++constexpr CGFloat kHorizontalPad = 12.0;
++
++NSButton* MakeHeaderButton(NSString* title, id target, SEL action) {
++  NSButton* btn = [NSButton buttonWithTitle:title target:target action:action];
++  btn.bordered = NO;
++  btn.focusRingType = NSFocusRingTypeNone;
++  btn.refusesFirstResponder = YES;
++  btn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
++  btn.contentTintColor = [NSColor secondaryLabelColor];
++  return btn;
++}
++
++}  // namespace
++
++@implementation GalliumDownloadEntry
++
++@synthesize identifier = _identifier;
++@synthesize filename = _filename;
++@synthesize statusText = _statusText;
++@synthesize progress = _progress;
++@synthesize inProgress = _inProgress;
++@synthesize completed = _completed;
++@synthesize failed = _failed;
++@synthesize canShowInFinder = _canShowInFinder;
++@synthesize icon = _icon;
++
++@end
++
++@interface GalliumDownloadRowView : NSView
++
++- (instancetype)initWithEntry:(GalliumDownloadEntry*)entry
++                     callback:(void (^)(GalliumDownloadEntry* entry,
++                                        NSInteger actionKind))callback;
++
++@end
++
++@implementation GalliumDownloadRowView {
++  GalliumDownloadEntry* __strong _entry;
++  void (^_callback)(GalliumDownloadEntry*, NSInteger);
++  NSTrackingArea* __strong _trackingArea;
++  BOOL _hovered;
++  NSButton* __strong _actionButton;
++}
++
++- (instancetype)initWithEntry:(GalliumDownloadEntry*)entry
++                     callback:(void (^)(GalliumDownloadEntry* entry,
++                                        NSInteger actionKind))callback {
++  self = [super initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kRowHeight)];
++  if (!self) {
++    return nil;
++  }
++  _entry = entry;
++  _callback = [callback copy];
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = 8.0;
++  [self buildSubviews];
++  return self;
++}
++
++- (void)buildSubviews {
++  const CGFloat iconSize = 32.0;
++  NSImageView* iconView = [[NSImageView alloc]
++      initWithFrame:NSMakeRect(kHorizontalPad, (kRowHeight - iconSize) / 2.0,
++                               iconSize, iconSize)];
++  iconView.image = _entry.icon ?: [NSImage imageWithSystemSymbolName:@"doc.fill"
++                                              accessibilityDescription:nil];
++  iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
++  [self addSubview:iconView];
++
++  const CGFloat textX = kHorizontalPad + iconSize + 10.0;
++  const CGFloat buttonWidth = 24.0;
++  const CGFloat textWidth =
++      kPopoverWidth - textX - buttonWidth - kHorizontalPad - 8.0;
++
++  NSTextField* nameLabel =
++      [NSTextField labelWithString:_entry.filename ?: @""];
++  nameLabel.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
++  nameLabel.textColor = [NSColor labelColor];
++  nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
++  nameLabel.frame = NSMakeRect(textX, kRowHeight - 25.0, textWidth, 16.0);
++  [self addSubview:nameLabel];
++
++  if (_entry.inProgress) {
++    NSProgressIndicator* bar = [[NSProgressIndicator alloc]
++        initWithFrame:NSMakeRect(textX, 19.0, textWidth, 6.0)];
++    bar.controlSize = NSControlSizeSmall;
++    bar.style = NSProgressIndicatorStyleBar;
++    if (_entry.progress >= 0.0) {
++      bar.indeterminate = NO;
++      bar.minValue = 0.0;
++      bar.maxValue = 1.0;
++      bar.doubleValue = _entry.progress;
++    } else {
++      bar.indeterminate = YES;
++      [bar startAnimation:nil];
++    }
++    [self addSubview:bar];
++
++    NSTextField* subLabel =
++        [NSTextField labelWithString:_entry.statusText ?: @""];
++    subLabel.font = [NSFont systemFontOfSize:11];
++    subLabel.textColor = [NSColor secondaryLabelColor];
++    subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
++    subLabel.frame = NSMakeRect(textX, 4.0, textWidth, 14.0);
++    [self addSubview:subLabel];
++  } else {
++    NSTextField* subLabel =
++        [NSTextField labelWithString:_entry.statusText ?: @""];
++    subLabel.font = [NSFont systemFontOfSize:11.5];
++    subLabel.textColor = _entry.failed ? [NSColor systemRedColor]
++                                       : [NSColor secondaryLabelColor];
++    subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
++    subLabel.frame = NSMakeRect(textX, 13.0, textWidth, 15.0);
++    [self addSubview:subLabel];
++  }
++
++  NSString* symbolName = nil;
++  NSInteger tag = -1;
++  if (_entry.inProgress) {
++    symbolName = @"xmark.circle.fill";
++    tag = 2;  // Cancel
++  } else if (_entry.failed) {
++    symbolName = @"arrow.clockwise.circle.fill";
++    tag = 2;  // Retry
++  } else if (_entry.canShowInFinder) {
++    symbolName = @"magnifyingglass.circle.fill";
++    tag = 1;  // Show in Finder
++  }
++
++  if (symbolName) {
++    NSImage* img = [NSImage imageWithSystemSymbolName:symbolName
++                             accessibilityDescription:nil];
++    _actionButton = [NSButton buttonWithImage:img
++                                         target:self
++                                         action:@selector(actionClicked:)];
++    _actionButton.bordered = NO;
++    _actionButton.focusRingType = NSFocusRingTypeNone;
++    _actionButton.refusesFirstResponder = YES;
++    _actionButton.tag = tag;
++    _actionButton.contentTintColor = [NSColor secondaryLabelColor];
++    _actionButton.frame =
++        NSMakeRect(kPopoverWidth - kHorizontalPad - buttonWidth,
++                   (kRowHeight - buttonWidth) / 2.0, buttonWidth, buttonWidth);
++    [self addSubview:_actionButton];
++  }
++}
++
++- (void)actionClicked:(NSButton*)sender {
++  if (_callback) {
++    _callback(_entry, sender.tag);
++  }
++}
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_trackingArea) {
++    [self removeTrackingArea:_trackingArea];
++  }
++  _trackingArea = [[NSTrackingArea alloc]
++      initWithRect:self.bounds
++           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_trackingArea];
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  [self updateHoverAppearance];
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  [self updateHoverAppearance];
++}
++
++- (void)updateHoverAppearance {
++  if (_hovered) {
++    self.layer.backgroundColor =
++        [[NSColor labelColor] colorWithAlphaComponent:0.06].CGColor;
++  } else {
++    self.layer.backgroundColor = NSColor.clearColor.CGColor;
++  }
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self updateHoverAppearance];
++}
++
++- (void)mouseDown:(NSEvent*)event {
++  if (event.clickCount >= 2 && _callback && _entry.completed) {
++    _callback(_entry, 0);  // Open
++  }
++}
++
++@end
++
++@interface GalliumDownloadsPopover () <NSPopoverDelegate>
++@end
++
++@implementation GalliumDownloadsPopover {
++  __weak id<GalliumDownloadsPopoverDelegate> _delegate;
++  NSPopover* __strong _popover;
++  NSViewController* __strong _contentController;
++  NSView* __strong _containerView;
++  NSScrollView* __strong _scrollView;
++  NSView* __strong _documentView;
++  NSTextField* __strong _emptyLabel;
++  NSButton* __strong _clearButton;
++  NSArray<GalliumDownloadEntry*>* __strong _entries;
++}
++
++- (instancetype)initWithDelegate:(id<GalliumDownloadsPopoverDelegate>)delegate {
++  self = [super init];
++  if (!self) {
++    return nil;
++  }
++  _delegate = delegate;
++  _entries = @[];
++
++  _popover = [[NSPopover alloc] init];
++  _popover.behavior = NSPopoverBehaviorTransient;
++  _popover.animates = YES;
++  _popover.delegate = self;
++
++  _contentController = [[NSViewController alloc] init];
++  _containerView = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kHeaderHeight + kEmptyHeight)];
++
++  NSTextField* title = [NSTextField labelWithString:@"Downloads"];
++  title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++  title.textColor = [NSColor labelColor];
++  title.frame = NSMakeRect(kHorizontalPad, 10.0, 120.0, 18.0);
++  title.autoresizingMask = NSViewMinYMargin;
++
++  _clearButton = MakeHeaderButton(@"Clear", self, @selector(clearClicked:));
++  _clearButton.frame = NSMakeRect(kPopoverWidth - 52.0, 8.0, 42.0, 22.0);
++  _clearButton.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
++
++  NSButton* showAllButton =
++      MakeHeaderButton(@"Show All…", self, @selector(showAllClicked:));
++  showAllButton.frame = NSMakeRect(kPopoverWidth - 134.0, 8.0, 74.0, 22.0);
++  showAllButton.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
++
++  NSBox* divider = [[NSBox alloc]
++      initWithFrame:NSMakeRect(0, kEmptyHeight, kPopoverWidth, 1.0)];
++  divider.boxType = NSBoxSeparator;
++  divider.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
++
++  _scrollView = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight)];
++  _scrollView.drawsBackground = NO;
++  _scrollView.hasVerticalScroller = YES;
++  _scrollView.autohidesScrollers = YES;
++  _scrollView.borderType = NSNoBorder;
++  _scrollView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++
++  _documentView = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight)];
++  _scrollView.documentView = _documentView;
++
++  _emptyLabel = [NSTextField labelWithString:@"No Recent Downloads"];
++  _emptyLabel.font = [NSFont systemFontOfSize:12.5];
++  _emptyLabel.textColor = [NSColor secondaryLabelColor];
++  _emptyLabel.alignment = NSTextAlignmentCenter;
++  _emptyLabel.frame = NSMakeRect(16.0, 34.0, kPopoverWidth - 32.0, 20.0);
++  _emptyLabel.autoresizingMask = NSViewWidthSizable;
++
++  // Position header above scroll view.
++  NSView* headerView = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, kEmptyHeight, kPopoverWidth, kHeaderHeight)];
++  headerView.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
++  [headerView addSubview:title];
++  [headerView addSubview:showAllButton];
++  [headerView addSubview:_clearButton];
++
++  [_containerView addSubview:_scrollView];
++  [_containerView addSubview:_emptyLabel];
++  [_containerView addSubview:divider];
++  [_containerView addSubview:headerView];
++
++  _contentController.view = _containerView;
++  _popover.contentViewController = _contentController;
++  return self;
++}
++
++- (BOOL)isShown {
++  return _popover.shown;
++}
++
++- (void)updateEntries:(NSArray<GalliumDownloadEntry*>*)entries {
++  _entries = [entries copy] ?: @[];
++  [self rebuildList];
++}
++
++- (void)rebuildList {
++  for (NSView* sub in [_documentView.subviews copy]) {
++    [sub removeFromSuperview];
++  }
++
++  const NSUInteger count = _entries.count;
++  const CGFloat listHeight =
++      count == 0 ? kEmptyHeight : MIN(count * kRowHeight, kMaxListHeight);
++  const CGFloat totalHeight = kHeaderHeight + listHeight;
++  _popover.contentSize = NSMakeSize(kPopoverWidth, totalHeight);
++  _containerView.frame = NSMakeRect(0, 0, kPopoverWidth, totalHeight);
++  _emptyLabel.hidden = (count > 0);
++
++  _clearButton.enabled = (count > 0);
++  if (count == 0) {
++    _documentView.frame = NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight);
++    return;
++  }
++
++  const CGFloat docHeight = count * kRowHeight;
++  _documentView.frame = NSMakeRect(0, 0, kPopoverWidth, docHeight);
++  __weak GalliumDownloadsPopover* weakSelf = self;
++  for (NSUInteger i = 0; i < count; ++i) {
++    GalliumDownloadEntry* entry = _entries[i];
++    GalliumDownloadRowView* row = [[GalliumDownloadRowView alloc]
++        initWithEntry:entry
++             callback:^(GalliumDownloadEntry* item, NSInteger actionKind) {
++               GalliumDownloadsPopover* strongSelf = weakSelf;
++               if (!strongSelf || !strongSelf->_delegate) {
++                 return;
++               }
++               if (actionKind == 0) {
++                 [strongSelf->_delegate downloadsPopover:strongSelf
++                                               openEntry:item];
++               } else if (actionKind == 1) {
++                 [strongSelf->_delegate downloadsPopover:strongSelf
++                                       showInFinderEntry:item];
++               } else if (actionKind == 2) {
++                 [strongSelf->_delegate downloadsPopover:strongSelf
++                                      cancelOrRetryEntry:item];
++               }
++             }];
++    CGFloat y = docHeight - ((CGFloat)(i + 1) * kRowHeight);
++    row.frame = NSMakeRect(4.0, y, kPopoverWidth - 8.0, kRowHeight);
++    [_documentView addSubview:row];
++  }
++
++  // Scroll to top (latest download).
++  if (docHeight > listHeight) {
++    [_documentView scrollPoint:NSMakePoint(0, docHeight - listHeight)];
++  }
++}
++
++- (void)showRelativeToView:(NSView*)anchorView {
++  if (_popover.shown) {
++    [_popover close];
++    return;
++  }
++  [self rebuildList];
++  [_popover showRelativeToRect:anchorView.bounds
++                        ofView:anchorView
++                 preferredEdge:NSRectEdgeMinY];
++}
++
++- (void)close {
++  [_popover close];
++}
++
++- (void)clearClicked:(id)sender {
++  [_delegate downloadsPopoverClearAll:self];
++}
++
++- (void)showAllClicked:(id)sender {
++  [_popover close];
++  [_delegate downloadsPopoverShowAll:self];
++}
++
++@end
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/extensions_popover.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COCOA_GALLIUM_EXTENSIONS_POPOVER_H_
++#define CHROME_BROWSER_UI_COCOA_GALLIUM_EXTENSIONS_POPOVER_H_
++
++#import <AppKit/AppKit.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++// Snapshot of one browser extension action shown in the toolbar or popover.
++@interface GalliumExtensionEntry : NSObject
++
++@property(nonatomic, copy) NSString* actionId;
++@property(nonatomic, copy) NSString* title;
++@property(nonatomic, copy, nullable) NSString* tooltip;
++@property(nonatomic, strong, nullable) NSImage* icon;
++@property(nonatomic) BOOL pinned;
++@property(nonatomic) BOOL enabled;
++
++@end
++
++@protocol GalliumExtensionsPopoverDelegate <NSObject>
++
++- (void)extensionsPopover:(id)popover
++        activateExtension:(GalliumExtensionEntry*)entry;
++- (void)extensionsPopover:(id)popover
++       togglePinExtension:(GalliumExtensionEntry*)entry;
++- (nullable NSMenu*)extensionsPopover:(id)popover
++              contextMenuForExtension:(GalliumExtensionEntry*)entry;
++- (void)extensionsPopoverManageExtensions:(id)popover;
++
++@end
++
++// Safari-style Extensions menu popover with pin/unpin toggles and action rows.
++@interface GalliumExtensionsPopover : NSObject
++
++- (instancetype)initWithDelegate:(id<GalliumExtensionsPopoverDelegate>)delegate
++    NS_DESIGNATED_INITIALIZER;
++- (instancetype)init NS_UNAVAILABLE;
++
++@property(nonatomic, readonly, getter=isShown) BOOL shown;
++
++- (void)updateEntries:(NSArray<GalliumExtensionEntry*>*)entries;
++- (void)showRelativeToView:(NSView*)anchorView;
++- (void)close;
++
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif  // CHROME_BROWSER_UI_COCOA_GALLIUM_EXTENSIONS_POPOVER_H_
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/extensions_popover.mm
+@@ -0,0 +1,342 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/cocoa/gallium/extensions_popover.h"
++
++namespace {
++
++constexpr CGFloat kPopoverWidth = 276.0;
++constexpr CGFloat kHeaderHeight = 36.0;
++constexpr CGFloat kFooterHeight = 38.0;
++constexpr CGFloat kRowHeight = 38.0;
++constexpr CGFloat kMaxListHeight = 304.0;
++constexpr CGFloat kEmptyHeight = 64.0;
++constexpr CGFloat kHorizontalPad = 12.0;
++
++}  // namespace
++
++@implementation GalliumExtensionEntry
++
++@synthesize actionId = _actionId;
++@synthesize title = _title;
++@synthesize tooltip = _tooltip;
++@synthesize icon = _icon;
++@synthesize pinned = _pinned;
++@synthesize enabled = _enabled;
++
++@end
++
++@interface GalliumExtensionRowView : NSView
++
++- (instancetype)
++      initWithEntry:(GalliumExtensionEntry*)entry
++         onActivate:(void (^)(GalliumExtensionEntry*))onActivate
++        onTogglePin:(void (^)(GalliumExtensionEntry*))onTogglePin
++    onContextMenu:(NSMenu* _Nullable (^)(GalliumExtensionEntry*))onContextMenu;
++
++@end
++
++@implementation GalliumExtensionRowView {
++  GalliumExtensionEntry* __strong _entry;
++  void (^_onActivate)(GalliumExtensionEntry*);
++  void (^_onTogglePin)(GalliumExtensionEntry*);
++  NSMenu* _Nullable (^_onContextMenu)(GalliumExtensionEntry*);
++  NSTrackingArea* __strong _trackingArea;
++  BOOL _hovered;
++}
++
++- (instancetype)
++      initWithEntry:(GalliumExtensionEntry*)entry
++         onActivate:(void (^)(GalliumExtensionEntry*))onActivate
++        onTogglePin:(void (^)(GalliumExtensionEntry*))onTogglePin
++    onContextMenu:(NSMenu* _Nullable (^)(GalliumExtensionEntry*))onContextMenu {
++  self = [super initWithFrame:NSMakeRect(0, 0, kPopoverWidth - 8.0, kRowHeight)];
++  if (!self) {
++    return nil;
++  }
++  _entry = entry;
++  _onActivate = [onActivate copy];
++  _onTogglePin = [onTogglePin copy];
++  _onContextMenu = [onContextMenu copy];
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = 7.0;
++  [self buildSubviews];
++  return self;
++}
++
++- (void)buildSubviews {
++  const CGFloat width = self.bounds.size.width;
++  const CGFloat iconSize = 18.0;
++  NSImageView* iconView = [[NSImageView alloc]
++      initWithFrame:NSMakeRect(10.0, (kRowHeight - iconSize) / 2.0, iconSize,
++                               iconSize)];
++  iconView.image = _entry.icon ?: [NSImage imageWithSystemSymbolName:@"puzzlepiece.extension"
++                                              accessibilityDescription:nil];
++  iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
++  iconView.alphaValue = _entry.enabled ? 1.0 : 0.45;
++  [self addSubview:iconView];
++
++  const CGFloat pinSize = 24.0;
++  NSButton* pinButton = [NSButton
++      buttonWithImage:[NSImage imageWithSystemSymbolName:
++                                   (_entry.pinned ? @"pin.fill" : @"pin")
++                                accessibilityDescription:
++                                    (_entry.pinned ? @"Unpin" : @"Pin")]
++               target:self
++               action:@selector(pinClicked:)];
++  pinButton.bordered = NO;
++  pinButton.focusRingType = NSFocusRingTypeNone;
++  pinButton.refusesFirstResponder = YES;
++  pinButton.frame = NSMakeRect(width - pinSize - 8.0,
++                               (kRowHeight - pinSize) / 2.0, pinSize, pinSize);
++  pinButton.contentTintColor = _entry.pinned ? [NSColor controlAccentColor]
++                                             : [NSColor tertiaryLabelColor];
++  [self addSubview:pinButton];
++
++  const CGFloat textX = 36.0;
++  NSTextField* label = [NSTextField labelWithString:_entry.title ?: @""];
++  label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
++  label.textColor =
++      _entry.enabled ? [NSColor labelColor] : [NSColor secondaryLabelColor];
++  label.lineBreakMode = NSLineBreakByTruncatingTail;
++  label.frame = NSMakeRect(textX, (kRowHeight - 17.0) / 2.0,
++                           width - textX - pinSize - 14.0, 17.0);
++  [self addSubview:label];
++  self.toolTip = _entry.tooltip;
++}
++
++- (void)pinClicked:(id)sender {
++  if (_onTogglePin) {
++    _onTogglePin(_entry);
++  }
++}
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_trackingArea) {
++    [self removeTrackingArea:_trackingArea];
++  }
++  _trackingArea = [[NSTrackingArea alloc]
++      initWithRect:self.bounds
++           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_trackingArea];
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  [self updateHover];
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  [self updateHover];
++}
++
++- (void)updateHover {
++  self.layer.backgroundColor =
++      _hovered ? [[NSColor labelColor] colorWithAlphaComponent:0.07].CGColor
++               : NSColor.clearColor.CGColor;
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self updateHover];
++}
++
++- (void)mouseUp:(NSEvent*)event {
++  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
++  if (NSPointInRect(pt, self.bounds) && _onActivate) {
++    _onActivate(_entry);
++  }
++}
++
++- (NSMenu*)menuForEvent:(NSEvent*)event {
++  return _onContextMenu ? _onContextMenu(_entry) : nil;
++}
++
++@end
++
++@implementation GalliumExtensionsPopover {
++  __weak id<GalliumExtensionsPopoverDelegate> _delegate;
++  NSPopover* __strong _popover;
++  NSViewController* __strong _contentController;
++  NSView* __strong _containerView;
++  NSScrollView* __strong _scrollView;
++  NSView* __strong _documentView;
++  NSTextField* __strong _emptyLabel;
++  NSArray<GalliumExtensionEntry*>* __strong _entries;
++}
++
++- (instancetype)initWithDelegate:
++    (id<GalliumExtensionsPopoverDelegate>)delegate {
++  self = [super init];
++  if (!self) {
++    return nil;
++  }
++  _delegate = delegate;
++  _entries = @[];
++
++  _popover = [[NSPopover alloc] init];
++  _popover.behavior = NSPopoverBehaviorTransient;
++  _popover.animates = YES;
++
++  _contentController = [[NSViewController alloc] init];
++  const CGFloat initialHeight = kHeaderHeight + kEmptyHeight + kFooterHeight;
++  _containerView =
++      [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, initialHeight)];
++
++  NSView* header = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, initialHeight - kHeaderHeight, kPopoverWidth,
++                               kHeaderHeight)];
++  header.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
++  NSTextField* title = [NSTextField labelWithString:@"Extensions"];
++  title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++  title.textColor = [NSColor labelColor];
++  title.frame = NSMakeRect(kHorizontalPad, 9.0, 180.0, 18.0);
++  [header addSubview:title];
++
++  NSBox* topSep = [[NSBox alloc]
++      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, 1.0)];
++  topSep.boxType = NSBoxSeparator;
++  [header addSubview:topSep];
++
++  _scrollView = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(0, kFooterHeight, kPopoverWidth, kEmptyHeight)];
++  _scrollView.drawsBackground = NO;
++  _scrollView.hasVerticalScroller = YES;
++  _scrollView.autohidesScrollers = YES;
++  _scrollView.borderType = NSNoBorder;
++  _scrollView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++
++  _documentView = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight)];
++  _scrollView.documentView = _documentView;
++
++  _emptyLabel = [NSTextField labelWithString:@"No Extensions Installed"];
++  _emptyLabel.font = [NSFont systemFontOfSize:12];
++  _emptyLabel.textColor = [NSColor secondaryLabelColor];
++  _emptyLabel.alignment = NSTextAlignmentCenter;
++  _emptyLabel.frame =
++      NSMakeRect(16.0, kFooterHeight + 22.0, kPopoverWidth - 32.0, 18.0);
++  _emptyLabel.autoresizingMask = NSViewWidthSizable;
++
++  NSView* footer = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kFooterHeight)];
++  footer.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
++  NSBox* bottomSep = [[NSBox alloc]
++      initWithFrame:NSMakeRect(0, kFooterHeight - 1.0, kPopoverWidth, 1.0)];
++  bottomSep.boxType = NSBoxSeparator;
++  [footer addSubview:bottomSep];
++
++  NSButton* manageBtn = [NSButton buttonWithTitle:@"Manage Extensions…"
++                                           target:self
++                                           action:@selector(manageClicked:)];
++  manageBtn.bordered = NO;
++  manageBtn.focusRingType = NSFocusRingTypeNone;
++  manageBtn.refusesFirstResponder = YES;
++  manageBtn.image = [NSImage imageWithSystemSymbolName:@"gearshape"
++                              accessibilityDescription:nil];
++  manageBtn.imagePosition = NSImageLeading;
++  manageBtn.imageHugsTitle = YES;
++  manageBtn.alignment = NSTextAlignmentCenter;
++  manageBtn.font = [NSFont systemFontOfSize:12.5];
++  manageBtn.contentTintColor = [NSColor labelColor];
++  manageBtn.frame = NSMakeRect(8.0, 5.0, kPopoverWidth - 16.0, 26.0);
++  [footer addSubview:manageBtn];
++
++  [_containerView addSubview:footer];
++  [_containerView addSubview:_scrollView];
++  [_containerView addSubview:_emptyLabel];
++  [_containerView addSubview:header];
++
++  _contentController.view = _containerView;
++  _popover.contentViewController = _contentController;
++  return self;
++}
++
++- (BOOL)isShown {
++  return _popover.shown;
++}
++
++- (void)updateEntries:(NSArray<GalliumExtensionEntry*>*)entries {
++  _entries = [entries copy] ?: @[];
++  [self rebuildList];
++}
++
++- (void)rebuildList {
++  for (NSView* sub in [_documentView.subviews copy]) {
++    [sub removeFromSuperview];
++  }
++  const NSUInteger count = _entries.count;
++  const CGFloat listHeight =
++      count == 0 ? kEmptyHeight : MIN(count * kRowHeight, kMaxListHeight);
++  const CGFloat totalHeight = kHeaderHeight + listHeight + kFooterHeight;
++  _popover.contentSize = NSMakeSize(kPopoverWidth, totalHeight);
++  _containerView.frame = NSMakeRect(0, 0, kPopoverWidth, totalHeight);
++  _emptyLabel.hidden = (count > 0);
++
++  if (count == 0) {
++    _documentView.frame = NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight);
++    return;
++  }
++
++  const CGFloat docHeight = count * kRowHeight;
++  _documentView.frame = NSMakeRect(0, 0, kPopoverWidth, docHeight);
++  __weak GalliumExtensionsPopover* weakSelf = self;
++  for (NSUInteger i = 0; i < count; ++i) {
++    GalliumExtensionEntry* entry = _entries[i];
++    GalliumExtensionRowView* row = [[GalliumExtensionRowView alloc]
++        initWithEntry:entry
++        onActivate:^(GalliumExtensionEntry* item) {
++          GalliumExtensionsPopover* strongSelf = weakSelf;
++          if (!strongSelf) {
++            return;
++          }
++          [strongSelf->_popover close];
++          [strongSelf->_delegate extensionsPopover:strongSelf
++                                 activateExtension:item];
++        }
++        onTogglePin:^(GalliumExtensionEntry* item) {
++          GalliumExtensionsPopover* strongSelf = weakSelf;
++          if (!strongSelf) {
++            return;
++          }
++          [strongSelf->_delegate extensionsPopover:strongSelf
++                                togglePinExtension:item];
++        }
++        onContextMenu:^NSMenu*(GalliumExtensionEntry* item) {
++          GalliumExtensionsPopover* strongSelf = weakSelf;
++          return strongSelf ? [strongSelf->_delegate extensionsPopover:strongSelf
++                                               contextMenuForExtension:item]
++                            : nil;
++        }];
++    CGFloat y = docHeight - ((CGFloat)(i + 1) * kRowHeight);
++    row.frame = NSMakeRect(4.0, y, kPopoverWidth - 8.0, kRowHeight);
++    [_documentView addSubview:row];
++  }
++}
++
++- (void)showRelativeToView:(NSView*)anchorView {
++  if (_popover.shown) {
++    [_popover close];
++    return;
++  }
++  [self rebuildList];
++  [_popover showRelativeToRect:anchorView.bounds
++                        ofView:anchorView
++                 preferredEdge:NSRectEdgeMinY];
++}
++
++- (void)close {
++  [_popover close];
++}
++
++- (void)manageClicked:(id)sender {
++  [_popover close];
++  [_delegate extensionsPopoverManageExtensions:self];
++}
++
++@end
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COCOA_GALLIUM_SEPARATE_TAB_BAR_VIEW_H_
++#define CHROME_BROWSER_UI_COCOA_GALLIUM_SEPARATE_TAB_BAR_VIEW_H_
++
++#import <AppKit/AppKit.h>
++
++#import "chrome/browser/ui/cocoa/gallium/tab_bar_view.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++// Full-width 32pt Safari Separate Tab Bar shown below the main toolbar when
++// users prefer a dedicated tab strip. Reuses GalliumTabBarItem and
++// GalliumTabBarViewDelegate.
++@interface GalliumSeparateTabBarView : NSView
++
++@property(nonatomic, weak, nullable) id<GalliumTabBarViewDelegate> delegate;
++@property(nonatomic, copy) NSColor* toolbarColor;
++@property(nonatomic) BOOL alwaysShowTitles;
++@property(nonatomic) BOOL incognito;
++
++@property(nonatomic, readonly) NSArray<GalliumTabBarItem*>* items;
++@property(nonatomic, readonly, nullable) GalliumTabBarItem* activeItem;
++
++- (void)insertItem:(GalliumTabBarItem*)item atIndex:(NSUInteger)index;
++- (void)removeItem:(GalliumTabBarItem*)item;
++- (void)moveItem:(GalliumTabBarItem*)item toIndex:(NSUInteger)index;
++- (void)setActiveItem:(nullable GalliumTabBarItem*)item;
++- (void)updateItem:(GalliumTabBarItem*)item;
++- (void)performWithoutAnimation:(void (^)(void))changes;
++- (void)updatePreviewThumbnail:(nullable NSImage*)thumbnail
++                       forItem:(GalliumTabBarItem*)item;
++- (NSRect)frameInWindowForItem:(GalliumTabBarItem*)item;
++
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif  // CHROME_BROWSER_UI_COCOA_GALLIUM_SEPARATE_TAB_BAR_VIEW_H_
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+@@ -0,0 +1,804 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.h"
++
++#import <QuartzCore/QuartzCore.h>
++#include <algorithm>
++#include <cmath>
++
++#import "chrome/browser/ui/cocoa/gallium/tab_hover_preview.h"
++
++namespace {
++
++constexpr CGFloat kBarHeight = 32.0;
++constexpr CGFloat kHorizontalMargin = 8.0;
++constexpr CGFloat kTabTopInset = 3.0;
++constexpr CGFloat kTabBottomInset = 4.0;
++constexpr CGFloat kPinnedWidth = 36.0;
++constexpr CGFloat kTabGap = 2.0;
++constexpr CGFloat kDragDetachVerticalThreshold = 36.0;
++constexpr NSTimeInterval kHoverPreviewDelay = 0.4;
++
++BOOL IsColorDark(NSColor* color) {
++  NSColor* rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
++  if (!rgb) {
++    return NO;
++  }
++  const CGFloat luminance =
++      0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent +
++      0.0722 * rgb.blueComponent;
++  return luminance < 0.5;
++}
++
++}  // namespace
++
++@interface GalliumSeparateTabRowView : NSView
++
++@property(nonatomic, readonly) GalliumTabBarItem* item;
++@property(nonatomic) BOOL active;
++@property(nonatomic) BOOL hovered;
++@property(nonatomic) BOOL alwaysShowTitles;
++@property(nonatomic) BOOL incognito;
++@property(nonatomic, copy) NSColor* toolbarColor;
++
++- (instancetype)initWithItem:(GalliumTabBarItem*)item
++                     onClose:(void (^)(GalliumTabBarItem*))onClose
++                onToggleMute:(void (^)(GalliumTabBarItem*))onToggleMute;
++- (void)refreshContent;
++
++@end
++
++@implementation GalliumSeparateTabRowView {
++  void (^_onClose)(GalliumTabBarItem*);
++  void (^_onToggleMute)(GalliumTabBarItem*);
++  NSButton* __strong _closeButton;
++  NSImageView* __strong _faviconView;
++  NSProgressIndicator* __strong _spinner;
++  NSTextField* __strong _titleLabel;
++  NSButton* __strong _muteButton;
++}
++
++@synthesize item = _item;
++@synthesize active = _active;
++@synthesize hovered = _hovered;
++@synthesize alwaysShowTitles = _alwaysShowTitles;
++@synthesize incognito = _incognito;
++@synthesize toolbarColor = _toolbarColor;
++
++- (instancetype)initWithItem:(GalliumTabBarItem*)item
++                     onClose:(void (^)(GalliumTabBarItem*))onClose
++                onToggleMute:(void (^)(GalliumTabBarItem*))onToggleMute {
++  self = [super initWithFrame:NSZeroRect];
++  if (!self) {
++    return nil;
++  }
++  _item = item;
++  _onClose = [onClose copy];
++  _onToggleMute = [onToggleMute copy];
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = 8.0;
++
++  _closeButton = [NSButton
++      buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark"
++                                accessibilityDescription:@"Close Tab"]
++               target:self
++               action:@selector(closePressed:)];
++  _closeButton.bordered = NO;
++  _closeButton.symbolConfiguration =
++      [NSImageSymbolConfiguration configurationWithPointSize:9.5
++                                                    weight:NSFontWeightBold];
++  [self addSubview:_closeButton];
++
++  _faviconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
++  _faviconView.imageScaling = NSImageScaleProportionallyUpOrDown;
++  [self addSubview:_faviconView];
++
++  _spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 12, 12)];
++  _spinner.style = NSProgressIndicatorStyleSpinning;
++  _spinner.controlSize = NSControlSizeMini;
++  _spinner.indeterminate = YES;
++  _spinner.hidden = YES;
++  [self addSubview:_spinner];
++
++  _titleLabel = [NSTextField labelWithString:@""];
++  _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
++  _titleLabel.maximumNumberOfLines = 1;
++  [self addSubview:_titleLabel];
++
++  _muteButton = [[NSButton alloc] initWithFrame:NSZeroRect];
++  _muteButton.bordered = NO;
++  _muteButton.target = self;
++  _muteButton.action = @selector(mutePressed:);
++  [self addSubview:_muteButton];
++
++  [self refreshContent];
++  return self;
++}
++
++- (BOOL)isFlipped {
++  return NO;
++}
++
++- (NSView*)hitTest:(NSPoint)point {
++  NSPoint local = [self convertPoint:point fromView:self.superview];
++  if (!_closeButton.hidden && NSPointInRect(local, _closeButton.frame)) {
++    return _closeButton;
++  }
++  if (!_muteButton.hidden && NSPointInRect(local, _muteButton.frame)) {
++    return _muteButton;
++  }
++  return nil;
++}
++
++- (void)closePressed:(id)sender {
++  if (_onClose) {
++    _onClose(_item);
++  }
++}
++
++- (void)mutePressed:(id)sender {
++  if (_onToggleMute) {
++    _onToggleMute(_item);
++  }
++}
++
++- (void)setActive:(BOOL)active {
++  if (_active == active) {
++    return;
++  }
++  _active = active;
++  [self refreshContent];
++  self.needsLayout = YES;
++}
++
++- (void)setHovered:(BOOL)hovered {
++  if (_hovered == hovered) {
++    return;
++  }
++  _hovered = hovered;
++  [self updateBackground];
++  [self layout];
++}
++
++- (void)setToolbarColor:(NSColor*)toolbarColor {
++  _toolbarColor = [toolbarColor copy];
++  [self updateBackground];
++}
++
++- (void)setIncognito:(BOOL)incognito {
++  _incognito = incognito;
++  [self updateBackground];
++}
++
++- (void)refreshContent {
++  _titleLabel.stringValue = _item.title.length > 0 ? _item.title : @"Untitled";
++  _titleLabel.font = [NSFont
++      systemFontOfSize:12.0
++                weight:_active ? NSFontWeightMedium : NSFontWeightRegular];
++
++  const BOOL showSpinner = !_active && _item.loading;
++  _spinner.hidden = !showSpinner;
++  _faviconView.hidden = showSpinner;
++  if (showSpinner) {
++    [_spinner startAnimation:nil];
++  } else {
++    [_spinner stopAnimation:nil];
++    _faviconView.image =
++        _item.favicon
++            ?: [NSImage imageWithSystemSymbolName:@"globe"
++                         accessibilityDescription:nil];
++  }
++
++  const BOOL showAudio = _item.audible || _item.muted;
++  _muteButton.hidden = !showAudio;
++  if (showAudio) {
++    NSString* sym = _item.muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill";
++    _muteButton.image = [NSImage imageWithSystemSymbolName:sym
++                                  accessibilityDescription:nil];
++    _muteButton.contentTintColor = [NSColor secondaryLabelColor];
++  }
++
++  [self updateBackground];
++  self.needsLayout = YES;
++}
++
++- (void)updateBackground {
++  const BOOL dark =
++      self.effectiveAppearance.name == NSAppearanceNameDarkAqua ||
++      self.effectiveAppearance.name == NSAppearanceNameVibrantDark ||
++      (_toolbarColor && IsColorDark(_toolbarColor)) || _incognito;
++
++  NSColor* label = dark ? [NSColor whiteColor] : [NSColor blackColor];
++  _titleLabel.textColor =
++      [label colorWithAlphaComponent:_active ? 0.92 : 0.72];
++  _closeButton.contentTintColor =
++      [label colorWithAlphaComponent:0.55];
++
++  if (_active) {
++    NSColor* fill =
++        _incognito
++            ? [[NSColor whiteColor] colorWithAlphaComponent:0.15]
++            : (dark ? [[NSColor whiteColor] colorWithAlphaComponent:0.14]
++                    : [[NSColor whiteColor] colorWithAlphaComponent:0.88]);
++    self.layer.backgroundColor = fill.CGColor;
++    self.layer.borderWidth = 0.5;
++    self.layer.borderColor =
++        [label colorWithAlphaComponent:dark ? 0.18 : 0.10].CGColor;
++  } else if (_hovered) {
++    self.layer.backgroundColor =
++        [label colorWithAlphaComponent:dark ? 0.07 : 0.05].CGColor;
++    self.layer.borderWidth = 0.0;
++  } else {
++    self.layer.backgroundColor = NSColor.clearColor.CGColor;
++    self.layer.borderWidth = 0.0;
++  }
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self updateBackground];
++}
++
++- (void)layout {
++  [super layout];
++  const NSRect b = self.bounds;
++  const CGFloat w = NSWidth(b);
++  const CGFloat h = NSHeight(b);
++
++  if (_item.pinned) {
++    _closeButton.hidden = YES;
++    _titleLabel.hidden = YES;
++    _muteButton.hidden = YES;
++    const CGFloat iconSize = 14.0;
++    NSRect r = NSMakeRect(std::round((w - iconSize) / 2.0),
++                          std::round((h - iconSize) / 2.0), iconSize, iconSize);
++    _faviconView.frame = r;
++    _spinner.frame = NSMakeRect(std::round((w - 12.0) / 2.0),
++                                std::round((h - 12.0) / 2.0), 12.0, 12.0);
++    return;
++  }
++
++  const BOOL showClose = (_hovered || _active) && w >= 60.0;
++  _closeButton.hidden = !showClose;
++  if (showClose) {
++    _closeButton.frame = NSMakeRect(6.0, std::round((h - 16.0) / 2.0), 16.0, 16.0);
++  }
++
++  const BOOL showAudio = (_item.audible || _item.muted) && w >= 72.0;
++  _muteButton.hidden = !showAudio;
++  CGFloat rightEdge = w - 8.0;
++  if (showAudio) {
++    _muteButton.frame =
++        NSMakeRect(w - 22.0, std::round((h - 16.0) / 2.0), 16.0, 16.0);
++    rightEdge = NSMinX(_muteButton.frame) - 4.0;
++  }
++
++  const BOOL showTitle = _alwaysShowTitles || w >= 64.0;
++  _titleLabel.hidden = !showTitle;
++
++  const CGFloat iconSize = 14.0;
++  const CGFloat iconY = std::round((h - iconSize) / 2.0);
++  if (!showTitle) {
++    CGFloat iconX = std::round((w - iconSize) / 2.0);
++    _faviconView.frame = NSMakeRect(iconX, iconY, iconSize, iconSize);
++    _spinner.frame = NSMakeRect(std::round((w - 12.0) / 2.0),
++                                std::round((h - 12.0) / 2.0), 12.0, 12.0);
++    return;
++  }
++
++  CGFloat leftInset = showClose ? 24.0 : 8.0;
++  const CGFloat contentAvailable = MAX(0.0, rightEdge - leftInset);
++  const CGFloat titleW =
++      MIN(ceil(_titleLabel.cell.cellSize.width),
++          MAX(0.0, contentAvailable - iconSize - 6.0));
++  const CGFloat groupW = iconSize + 6.0 + titleW;
++  const CGFloat groupX =
++      std::round(leftInset + MAX(0.0, (contentAvailable - groupW) / 2.0));
++  _faviconView.frame = NSMakeRect(groupX, iconY, iconSize, iconSize);
++  _spinner.frame = NSMakeRect(groupX + 1.0,
++                              std::round((h - 12.0) / 2.0), 12.0, 12.0);
++  const CGFloat titleX = groupX + iconSize + 6.0;
++  _titleLabel.frame =
++      NSMakeRect(titleX, std::round((h - 15.0) / 2.0), titleW, 15.0);
++}
++
++@end
++
++@implementation GalliumSeparateTabBarView {
++  NSMutableArray<GalliumTabBarItem*>* __strong _items;
++  NSMutableDictionary<NSNumber*, GalliumSeparateTabRowView*>* __strong _rows;
++  NSMutableArray<NSView*>* __strong _dividers;
++  GalliumTabBarItem* __strong _activeItem;
++  GalliumTabBarItem* __strong _hoveredItem;
++  GalliumTabBarItem* __strong _draggingItem;
++  NSPoint _dragStartInWindow;
++  CGFloat _dragOffsetX;
++  NSInteger _dragVisualIndex;
++  BOOL _didDrag;
++  BOOL _suppressAnimations;
++  NSTrackingArea* __strong _trackingArea;
++  NSTimer* __strong _previewTimer;
++  GalliumTabBarItem* __strong _previewItem;
++  GalliumTabHoverPreviewPanel* __strong _previewPanel;
++}
++
++@synthesize delegate = _delegate;
++@synthesize toolbarColor = _toolbarColor;
++@synthesize alwaysShowTitles = _alwaysShowTitles;
++@synthesize incognito = _incognito;
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  self = [super initWithFrame:frame];
++  if (!self) {
++    return nil;
++  }
++  _items = [NSMutableArray array];
++  _rows = [NSMutableDictionary dictionary];
++  _dividers = [NSMutableArray array];
++  _toolbarColor = [NSColor windowBackgroundColor];
++  _dragVisualIndex = NSNotFound;
++  self.wantsLayer = YES;
++  return self;
++}
++
++- (void)dealloc {
++  [_previewTimer invalidate];
++  [_previewPanel hide];
++}
++
++- (NSSize)intrinsicContentSize {
++  return NSMakeSize(NSViewNoIntrinsicMetric, kBarHeight);
++}
++
++- (NSArray<GalliumTabBarItem*>*)items {
++  return [_items copy];
++}
++
++- (GalliumTabBarItem*)activeItem {
++  return _activeItem;
++}
++
++- (void)performWithoutAnimation:(void (^)(void))changes {
++  BOOL previous = _suppressAnimations;
++  _suppressAnimations = YES;
++  if (changes) {
++    changes();
++  }
++  _suppressAnimations = previous;
++}
++
++- (void)insertItem:(GalliumTabBarItem*)item atIndex:(NSUInteger)index {
++  NSUInteger clamped = MIN(index, _items.count);
++  [_items insertObject:item atIndex:clamped];
++
++  __weak GalliumSeparateTabBarView* weakSelf = self;
++  GalliumSeparateTabRowView* row = [[GalliumSeparateTabRowView alloc]
++      initWithItem:item
++      onClose:^(GalliumTabBarItem* target) {
++        GalliumSeparateTabBarView* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return;
++        }
++        [strongSelf cancelPreview];
++        [strongSelf.delegate tabBarView:(GalliumTabBarView*)strongSelf
++                              closeItem:target];
++      }
++      onToggleMute:^(GalliumTabBarItem* target) {
++        GalliumSeparateTabBarView* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return;
++        }
++        [strongSelf.delegate tabBarView:(GalliumTabBarView*)strongSelf
++                      toggleMuteForItem:target];
++      }];
++  row.toolbarColor = _toolbarColor;
++  row.alwaysShowTitles = _alwaysShowTitles;
++  row.incognito = _incognito;
++  _rows[@(item.identifier)] = row;
++  [self addSubview:row];
++  [self layoutTabsAnimated:!_suppressAnimations];
++}
++
++- (void)removeItem:(GalliumTabBarItem*)item {
++  if (_previewItem == item) {
++    [self cancelPreview];
++  }
++  if (_hoveredItem == item) {
++    _hoveredItem = nil;
++  }
++  if (_activeItem == item) {
++    _activeItem = nil;
++  }
++  GalliumSeparateTabRowView* row = _rows[@(item.identifier)];
++  [row removeFromSuperview];
++  [_rows removeObjectForKey:@(item.identifier)];
++  [_items removeObject:item];
++  [self layoutTabsAnimated:!_suppressAnimations];
++}
++
++- (void)moveItem:(GalliumTabBarItem*)item toIndex:(NSUInteger)index {
++  NSUInteger oldIndex = [_items indexOfObject:item];
++  if (oldIndex == NSNotFound) {
++    return;
++  }
++  NSUInteger targetIndex = MIN(index, _items.count - 1);
++  if (oldIndex == targetIndex) {
++    return;
++  }
++  [_items removeObjectAtIndex:oldIndex];
++  [_items insertObject:item atIndex:targetIndex];
++  [self layoutTabsAnimated:!_suppressAnimations];
++}
++
++- (void)setActiveItem:(nullable GalliumTabBarItem*)item {
++  if (_activeItem == item) {
++    return;
++  }
++  if (_activeItem) {
++    _rows[@(_activeItem.identifier)].active = NO;
++  }
++  _activeItem = item;
++  if (_activeItem) {
++    _rows[@(_activeItem.identifier)].active = YES;
++  }
++  [self cancelPreview];
++  [self layoutTabsAnimated:NO];
++}
++
++- (void)updateItem:(GalliumTabBarItem*)item {
++  GalliumSeparateTabRowView* row = _rows[@(item.identifier)];
++  if (!row) {
++    return;
++  }
++  [row refreshContent];
++  [self layoutTabsAnimated:NO];
++}
++
++- (void)setToolbarColor:(NSColor*)toolbarColor {
++  _toolbarColor = [toolbarColor copy] ?: [NSColor windowBackgroundColor];
++  for (GalliumSeparateTabRowView* row in _rows.allValues) {
++    row.toolbarColor = _toolbarColor;
++  }
++  self.needsDisplay = YES;
++}
++
++- (void)setAlwaysShowTitles:(BOOL)alwaysShowTitles {
++  _alwaysShowTitles = alwaysShowTitles;
++  for (GalliumSeparateTabRowView* row in _rows.allValues) {
++    row.alwaysShowTitles = alwaysShowTitles;
++    row.needsLayout = YES;
++  }
++  [self layoutTabsAnimated:NO];
++}
++
++- (void)setIncognito:(BOOL)incognito {
++  _incognito = incognito;
++  for (GalliumSeparateTabRowView* row in _rows.allValues) {
++    row.incognito = incognito;
++  }
++  self.needsDisplay = YES;
++}
++
++- (void)setFrameSize:(NSSize)newSize {
++  [super setFrameSize:newSize];
++  [self layoutTabsAnimated:NO];
++}
++
++- (void)drawRect:(NSRect)dirtyRect {
++  [super drawRect:dirtyRect];
++  [[NSColor separatorColor] setFill];
++  NSRectFill(NSMakeRect(0, 0, NSWidth(self.bounds), 0.5));
++}
++
++- (void)layoutTabsAnimated:(BOOL)animated {
++  const NSUInteger count = _items.count;
++  if (count == 0) {
++    for (NSView* div in _dividers) {
++      div.hidden = YES;
++    }
++    return;
++  }
++
++  const CGFloat totalW = MAX(0.0, NSWidth(self.bounds) - 2.0 * kHorizontalMargin);
++  const CGFloat tabH = MAX(18.0, kBarHeight - kTabTopInset - kTabBottomInset);
++  NSUInteger pinnedCount = 0;
++  for (GalliumTabBarItem* item in _items) {
++    if (item.pinned) {
++      ++pinnedCount;
++    }
++  }
++  const NSUInteger unpinnedCount = count - pinnedCount;
++  const CGFloat gapsW = (count > 1) ? (count - 1) * kTabGap : 0.0;
++  const CGFloat pinnedTotalW = pinnedCount * kPinnedWidth;
++  const CGFloat remainingW = MAX(0.0, totalW - gapsW - pinnedTotalW);
++  const CGFloat unpinnedW =
++      unpinnedCount > 0 ? MAX(40.0, remainingW / unpinnedCount) : 0.0;
++
++  while (_dividers.count < count) {
++    NSView* div = [[NSView alloc] initWithFrame:NSZeroRect];
++    div.wantsLayer = YES;
++    div.layer.backgroundColor =
++        [[NSColor separatorColor] colorWithAlphaComponent:0.65].CGColor;
++    [self addSubview:div positioned:NSWindowBelow relativeTo:nil];
++    [_dividers addObject:div];
++  }
++
++  CGFloat x = kHorizontalMargin;
++  NSMutableArray<NSValue*>* rects = [NSMutableArray arrayWithCapacity:count];
++  for (NSUInteger i = 0; i < count; ++i) {
++    GalliumTabBarItem* item = _items[i];
++    CGFloat w = item.pinned ? kPinnedWidth : unpinnedW;
++    NSRect frame = NSMakeRect(std::round(x), kTabBottomInset, std::round(w), tabH);
++    [rects addObject:[NSValue valueWithRect:frame]];
++    x += w + kTabGap;
++  }
++
++  __weak GalliumSeparateTabBarView* weakSelf = self;
++  auto applyFrames = ^{
++    GalliumSeparateTabBarView* strongSelf = weakSelf;
++    if (!strongSelf) {
++      return;
++    }
++    for (NSUInteger i = 0; i < count; ++i) {
++      GalliumTabBarItem* item = strongSelf->_items[i];
++      GalliumSeparateTabRowView* row = strongSelf->_rows[@(item.identifier)];
++      if (item == strongSelf->_draggingItem) {
++        continue;
++      }
++      row.frame = rects[i].rectValue;
++    }
++  };
++
++  if (animated) {
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = 0.16;
++      context.allowsImplicitAnimation = YES;
++      applyFrames();
++    }];
++  } else {
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = 0.0;
++      applyFrames();
++    }];
++  }
++
++  for (NSUInteger i = 0; i < _dividers.count; ++i) {
++    NSView* div = _dividers[i];
++    if (i + 1 >= count) {
++      div.hidden = YES;
++      continue;
++    }
++    GalliumTabBarItem* left = _items[i];
++    GalliumTabBarItem* right = _items[i + 1];
++    const BOOL adjacentActiveOrHovered =
++        left == _activeItem || right == _activeItem ||
++        left == _hoveredItem || right == _hoveredItem ||
++        left == _draggingItem || right == _draggingItem;
++    div.hidden = adjacentActiveOrHovered;
++    if (!adjacentActiveOrHovered) {
++      NSRect lr = rects[i].rectValue;
++      div.frame = NSMakeRect(NSMaxX(lr) + 0.5, kTabBottomInset + 4.0, 1.0,
++                             tabH - 8.0);
++    }
++  }
++}
++
++- (nullable GalliumTabBarItem*)itemAtPoint:(NSPoint)point {
++  for (GalliumTabBarItem* item in _items) {
++    GalliumSeparateTabRowView* row = _rows[@(item.identifier)];
++    if (row && NSPointInRect(point, row.frame)) {
++      return item;
++    }
++  }
++  return nil;
++}
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_trackingArea) {
++    [self removeTrackingArea:_trackingArea];
++  }
++  _trackingArea = [[NSTrackingArea alloc]
++      initWithRect:self.bounds
++           options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
++                   NSTrackingActiveInKeyWindow
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_trackingArea];
++}
++
++- (void)setHoveredItem:(nullable GalliumTabBarItem*)item {
++  if (_hoveredItem == item) {
++    return;
++  }
++  if (_hoveredItem) {
++    _rows[@(_hoveredItem.identifier)].hovered = NO;
++  }
++  _hoveredItem = item;
++  if (_hoveredItem) {
++    _rows[@(_hoveredItem.identifier)].hovered = YES;
++  }
++  [self layoutTabsAnimated:NO];
++  [self schedulePreviewForItem:_hoveredItem];
++}
++
++- (void)schedulePreviewForItem:(nullable GalliumTabBarItem*)item {
++  [_previewTimer invalidate];
++  _previewTimer = nil;
++  if (!item || item == _activeItem || _draggingItem) {
++    [self cancelPreview];
++    return;
++  }
++  if (_previewItem && _previewItem != item) {
++    [self showPreviewForItem:item];
++    return;
++  }
++  __weak GalliumSeparateTabBarView* weakSelf = self;
++  _previewTimer =
++      [NSTimer scheduledTimerWithTimeInterval:kHoverPreviewDelay
++                                      repeats:NO
++                                        block:^(NSTimer* timer) {
++                                          GalliumSeparateTabBarView* strongSelf =
++                                              weakSelf;
++                                          if (strongSelf &&
++                                              strongSelf->_hoveredItem == item &&
++                                              item != strongSelf->_activeItem) {
++                                            [strongSelf showPreviewForItem:item];
++                                          }
++                                        }];
++}
++
++- (void)showPreviewForItem:(GalliumTabBarItem*)item {
++  _previewItem = item;
++  if ([self.delegate respondsToSelector:@selector(tabBarView:willShowPreviewForItem:)]) {
++    [self.delegate tabBarView:(GalliumTabBarView*)self willShowPreviewForItem:item];
++  }
++  if (!_previewPanel) {
++    _previewPanel = [[GalliumTabHoverPreviewPanel alloc] init];
++  }
++  NSRect winRect = [self frameInWindowForItem:item];
++  NSRect screenRect =
++      self.window ? [self.window convertRectToScreen:winRect] : NSZeroRect;
++  [_previewPanel showForAnchorRectInScreen:screenRect
++                                     title:item.title
++                                      host:item.hostString
++                                 thumbnail:item.thumbnail];
++}
++
++- (void)updatePreviewThumbnail:(nullable NSImage*)thumbnail
++                       forItem:(GalliumTabBarItem*)item {
++  item.thumbnail = thumbnail;
++  if (_previewItem == item && _previewPanel) {
++    [_previewPanel updateThumbnail:thumbnail];
++  }
++}
++
++- (void)cancelPreview {
++  [_previewTimer invalidate];
++  _previewTimer = nil;
++  if (_previewItem) {
++    _previewItem = nil;
++    [_previewPanel hide];
++    if ([self.delegate respondsToSelector:@selector(tabBarViewDidHidePreview:)]) {
++      [self.delegate tabBarViewDidHidePreview:(GalliumTabBarView*)self];
++    }
++  }
++}
++
++- (void)mouseMoved:(NSEvent*)event {
++  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
++  [self setHoveredItem:[self itemAtPoint:pt]];
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  [self setHoveredItem:nil];
++  [self cancelPreview];
++}
++
++- (void)mouseDown:(NSEvent*)event {
++  [self cancelPreview];
++  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
++  GalliumTabBarItem* item = [self itemAtPoint:pt];
++  if (!item) {
++    return;
++  }
++  _draggingItem = item;
++  _dragStartInWindow = event.locationInWindow;
++  GalliumSeparateTabRowView* row = _rows[@(item.identifier)];
++  _dragOffsetX = pt.x - NSMinX(row.frame);
++  _dragVisualIndex = [_items indexOfObject:item];
++  _didDrag = NO;
++  if (item != _activeItem) {
++    [self.delegate tabBarView:(GalliumTabBarView*)self selectItem:item];
++  }
++}
++
++- (void)mouseDragged:(NSEvent*)event {
++  if (!_draggingItem) {
++    return;
++  }
++  const CGFloat dx = event.locationInWindow.x - _dragStartInWindow.x;
++  const CGFloat dy = event.locationInWindow.y - _dragStartInWindow.y;
++  if (!_didDrag && hypot(dx, dy) < 4.0) {
++    return;
++  }
++  _didDrag = YES;
++
++  if (_items.count > 1 && fabs(dy) > kDragDetachVerticalThreshold &&
++      [self.delegate respondsToSelector:@selector(tabBarView:detachItem:atScreenPoint:)]) {
++    GalliumTabBarItem* detached = _draggingItem;
++    _draggingItem = nil;
++    NSPoint screenPt =
++        [self.window convertPointToScreen:event.locationInWindow];
++    [self.delegate tabBarView:(GalliumTabBarView*)self
++                   detachItem:detached
++                atScreenPoint:screenPt];
++    return;
++  }
++
++  GalliumSeparateTabRowView* dragRow = _rows[@(_draggingItem.identifier)];
++  [dragRow removeFromSuperview];
++  [self addSubview:dragRow positioned:NSWindowAbove relativeTo:nil];
++  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
++  NSRect f = dragRow.frame;
++  f.origin.x = MAX(kHorizontalMargin,
++                   MIN(pt.x - _dragOffsetX,
++                       NSWidth(self.bounds) - kHorizontalMargin - NSWidth(f)));
++  dragRow.frame = f;
++
++  const CGFloat midX = NSMidX(f);
++  NSUInteger currentIdx = [_items indexOfObject:_draggingItem];
++  for (NSUInteger i = 0; i < _items.count; ++i) {
++    if (i == currentIdx) {
++      continue;
++    }
++    GalliumTabBarItem* other = _items[i];
++    if (other.pinned != _draggingItem.pinned) {
++      continue;
++    }
++    GalliumSeparateTabRowView* otherRow = _rows[@(other.identifier)];
++    if ((i < currentIdx && midX < NSMidX(otherRow.frame)) ||
++        (i > currentIdx && midX > NSMidX(otherRow.frame))) {
++      [self.delegate tabBarView:(GalliumTabBarView*)self
++                       moveItem:_draggingItem
++                        toIndex:i];
++      break;
++    }
++  }
++}
++
++- (void)mouseUp:(NSEvent*)event {
++  if (!_draggingItem) {
++    return;
++  }
++  _draggingItem = nil;
++  _dragVisualIndex = NSNotFound;
++  [self layoutTabsAnimated:YES];
++}
++
++- (void)otherMouseUp:(NSEvent*)event {
++  if (event.buttonNumber != 2) {
++    return;
++  }
++  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
++  if (GalliumTabBarItem* item = [self itemAtPoint:pt]) {
++    [self.delegate tabBarView:(GalliumTabBarView*)self closeItem:item];
++  }
++}
++
++- (NSMenu*)menuForEvent:(NSEvent*)event {
++  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
++  if (GalliumTabBarItem* item = [self itemAtPoint:pt]) {
++    return [self.delegate tabBarView:(GalliumTabBarView*)self menuForItem:item];
++  }
++  return nil;
++}
++
++- (NSRect)frameInWindowForItem:(GalliumTabBarItem*)item {
++  GalliumSeparateTabRowView* row = _rows[@(item.identifier)];
++  return row ? [row convertRect:row.bounds toView:nil] : NSZeroRect;
++}
++
++@end
+--- a/chrome/browser/ui/cocoa/gallium/tab_bar_view.h
++++ b/chrome/browser/ui/cocoa/gallium/tab_bar_view.h
+@@ -23,8 +23,11 @@ NS_ASSUME_NONNULL_BEGIN
+ @property(nonatomic, readonly) int64_t identifier;
+ 
+ @property(nonatomic, copy) NSString* title;
++@property(nonatomic, copy, nullable) NSString* hostString;
+ @property(nonatomic, strong, nullable) NSImage* favicon;
++@property(nonatomic, strong, nullable) NSImage* thumbnail;
+ @property(nonatomic) BOOL pinned;
++@property(nonatomic) BOOL loading;
+ 
+ // Whether the tab is playing sound, and whether that sound is muted. The tab
+ // shows a speaker next to its title, like Safari does.
+@@ -52,6 +55,14 @@ NS_ASSUME_NONNULL_BEGIN
+ - (void)tabBarView:(GalliumTabBarView*)tabBarView
+     didMoveActiveTabToFrame:(NSRect)frame;
+ 
++@optional
++- (void)tabBarView:(GalliumTabBarView*)tabBarView
++        detachItem:(GalliumTabBarItem*)item
++     atScreenPoint:(NSPoint)screenPoint;
++- (void)tabBarView:(GalliumTabBarView*)tabBarView
++    willShowPreviewForItem:(GalliumTabBarItem*)item;
++- (void)tabBarViewDidHidePreview:(GalliumTabBarView*)tabBarView;
++
+ @end
+ 
+ // The tab bar of Safari's compact layout. The tabs share the toolbar row, and
+@@ -72,6 +83,11 @@ NS_ASSUME_NONNULL_BEGIN
+ // The toolbar's extent in window coordinates. The tabs are centered on it.
+ @property(nonatomic) NSRect centeringFrameInWindow;
+ 
++// Keep titles visible even in narrower tabs when enabled in preferences.
++@property(nonatomic) BOOL alwaysShowTitles;
++// Deepens tab pill contrast for Private Browsing windows.
++@property(nonatomic) BOOL incognito;
++
+ @property(nonatomic, readonly) NSArray<GalliumTabBarItem*>* items;
+ @property(nonatomic, readonly, nullable) GalliumTabBarItem* activeItem;
+ 
+@@ -91,6 +107,10 @@ NS_ASSUME_NONNULL_BEGIN
+ // Returns the frame of item's tab in window coordinates, or NSZeroRect.
+ - (NSRect)frameInWindowForItem:(GalliumTabBarItem*)item;
+ 
++// Updates the hover preview panel thumbnail when decoded asynchronously.
++- (void)updatePreviewThumbnail:(nullable NSImage*)thumbnail
++                       forItem:(GalliumTabBarItem*)item;
++
+ @end
+ 
+ NS_ASSUME_NONNULL_END
+--- a/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
++++ b/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
+@@ -12,11 +12,17 @@
+ 
+ #include "chrome/browser/ui/cocoa/gallium/spring.h"
+ #include "chrome/browser/ui/cocoa/gallium/tab_bar_layout.h"
++#import "chrome/browser/ui/cocoa/gallium/tab_hover_preview.h"
+ 
+ namespace {
+ 
+ namespace layout = gallium::tab_bar_layout;
+ 
++// Distance a tab must be dragged vertically before detaching into a new window.
++constexpr CGFloat kDragDetachVerticalThreshold = 36;
++constexpr NSTimeInterval kHoverPreviewDelay = 0.4;
++constexpr CGFloat kSpinnerSize = 12;
++
+ // Metrics measured from Safari's compact tab bar, in points.
+ 
+ // Inset of the active and hovered tabs' pills from the tab bar's top and
+@@ -167,8 +173,11 @@ double Now() {
+ 
+ @synthesize identifier = _identifier;
+ @synthesize title = _title;
++@synthesize hostString = _hostString;
+ @synthesize favicon = _favicon;
++@synthesize thumbnail = _thumbnail;
+ @synthesize pinned = _pinned;
++@synthesize loading = _loading;
+ @synthesize audible = _audible;
+ @synthesize muted = _muted;
+ 
+@@ -275,8 +284,10 @@ double Now() {
+ @property(nonatomic) BOOL active;
+ @property(nonatomic) BOOL hovered;
+ @property(nonatomic) BOOL pressed;
++@property(nonatomic) BOOL alwaysShowTitles;
+ @property(nonatomic, copy) NSColor* toolbarColor;
+ @property(nonatomic, readonly) GalliumTabCloseButton* closeButton;
++@property(nonatomic, readonly) NSButton* audioButton;
+ @property(nonatomic, readonly) NSView* contentView;
+ - (void)itemDidChange;
+ - (void)setContentBlurRadius:(CGFloat)radius;
+@@ -286,8 +297,9 @@ double Now() {
+ @implementation GalliumTabButton {
+   NSView* _contentView;
+   NSImageView* _faviconView;
++  NSProgressIndicator* _spinner;
+   NSTextField* _titleLabel;
+-  NSImageView* _audioView;
++  NSButton* _audioButton;
+   GalliumTabCloseButton* _closeButton;
+   CIFilter* _blurFilter;
+ 
+@@ -310,8 +322,10 @@ double Now() {
+ @synthesize active = _active;
+ @synthesize hovered = _hovered;
+ @synthesize pressed = _pressed;
++@synthesize alwaysShowTitles = _alwaysShowTitles;
+ @synthesize toolbarColor = _toolbarColor;
+ @synthesize closeButton = _closeButton;
++@synthesize audioButton = _audioButton;
+ @synthesize contentView = _contentView;
+ 
+ - (instancetype)initWithItem:(GalliumTabBarItem*)item {
+@@ -329,6 +343,14 @@ double Now() {
+     _faviconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+     [_contentView addSubview:_faviconView];
+ 
++    _spinner = [[NSProgressIndicator alloc]
++        initWithFrame:NSMakeRect(0, 0, kSpinnerSize, kSpinnerSize)];
++    _spinner.style = NSProgressIndicatorStyleSpinning;
++    _spinner.controlSize = NSControlSizeMini;
++    _spinner.indeterminate = YES;
++    _spinner.hidden = YES;
++    [_contentView addSubview:_spinner];
++
+     _titleLabel = [NSTextField labelWithString:@""];
+     _titleLabel.font = [NSFont systemFontOfSize:kTitleFontSize];
+     _titleLabel.textColor = GetTitleColor();
+@@ -337,10 +359,14 @@ double Now() {
+     _titleLabel.cell.truncatesLastVisibleLine = YES;
+     [_contentView addSubview:_titleLabel];
+ 
+-    _audioView = [[NSImageView alloc] init];
+-    _audioView.contentTintColor = NSColor.secondaryLabelColor;
+-    _audioView.hidden = YES;
+-    [_contentView addSubview:_audioView];
++    _audioButton = [[NSButton alloc] initWithFrame:NSZeroRect];
++    _audioButton.bordered = NO;
++    _audioButton.buttonType = NSButtonTypeMomentaryChange;
++    _audioButton.imagePosition = NSImageOnly;
++    _audioButton.focusRingType = NSFocusRingTypeNone;
++    _audioButton.contentTintColor = NSColor.secondaryLabelColor;
++    _audioButton.hidden = YES;
++    [_contentView addSubview:_audioButton];
+ 
+     _closeButton = [[GalliumTabCloseButton alloc]
+         initWithFrame:NSMakeRect(0, 0, kCloseButtonSize, kCloseButtonSize)];
+@@ -360,20 +386,32 @@ double Now() {
+   return YES;
+ }
+ 
+-// The tab bar handles the mouse for the whole tab, except its close button.
++// The tab bar handles the mouse for the whole tab, except its close and audio
++// buttons.
+ - (NSView*)hitTest:(NSPoint)point {
+   NSView* const hit = [super hitTest:point];
+   if (hit == _closeButton && !_closeButton.hidden) {
+     return hit;
+   }
++  if (hit == _audioButton && !_audioButton.hidden) {
++    return hit;
++  }
+   return hit ? self.superview : nil;
+ }
+ 
+ - (void)itemDidChange {
+-  _faviconView.image = _item.favicon
+-                           ?: [NSImage imageWithSystemSymbolName:@"globe"
+-                                        accessibilityDescription:nil];
+-  _faviconView.contentTintColor = NSColor.secondaryLabelColor;
++  const BOOL showSpinner = !_active && _item.loading;
++  _spinner.hidden = !showSpinner;
++  _faviconView.hidden = showSpinner;
++  if (showSpinner) {
++    [_spinner startAnimation:nil];
++  } else {
++    [_spinner stopAnimation:nil];
++    _faviconView.image = _item.favicon
++                             ?: [NSImage imageWithSystemSymbolName:@"globe"
++                                          accessibilityDescription:nil];
++    _faviconView.contentTintColor = NSColor.secondaryLabelColor;
++  }
+   _titleLabel.stringValue = _item.title ?: @"";
+   self.toolTip = _item.title;
+   if (_item.audible || _item.muted) {
+@@ -382,14 +420,14 @@ double Now() {
+             configurationWithPointSize:11
+                                 weight:NSFontWeightMedium
+                                  scale:NSImageSymbolScaleMedium];
+-    _audioView.image = [[NSImage
++    _audioButton.image = [[NSImage
+         imageWithSystemSymbolName:_item.muted ? @"speaker.slash.fill"
+                                               : @"speaker.wave.2.fill"
+-         accessibilityDescription:nil]
++         accessibilityDescription:_item.muted ? @"Unmute Tab" : @"Mute Tab"]
+         imageWithSymbolConfiguration:configuration];
+-    _audioView.hidden = NO;
++    _audioButton.hidden = NO;
+   } else {
+-    _audioView.hidden = YES;
++    _audioButton.hidden = YES;
+   }
+   self.needsLayout = YES;
+ }
+@@ -397,6 +435,7 @@ double Now() {
+ - (void)setActive:(BOOL)active {
+   _active = active;
+   _contentView.hidden = active;
++  [self itemDidChange];
+   [self updateCloseButton];
+   self.needsDisplay = YES;
+ }
+@@ -464,17 +503,22 @@ double Now() {
+       kCloseButtonSize);
+   [self updateCloseButton];
+ 
+-  // Pinned and narrow tabs only show their favicon.
++  // Pinned and narrow tabs only show their favicon unless Always Show Titles is on.
+   const bool favicon_only =
+-      _item.pinned || NSWidth(bounds) < kMinimumTitledTabWidth;
++      _item.pinned ||
++      (!_alwaysShowTitles && NSWidth(bounds) < kMinimumTitledTabWidth);
+   _titleLabel.hidden = favicon_only;
+-  _audioView.hidden = favicon_only || !(_item.audible || _item.muted);
++  _audioButton.hidden = favicon_only || !(_item.audible || _item.muted);
+ 
+   const CGFloat favicon_y = std::round((NSHeight(bounds) - kFaviconSize) / 2);
++  const CGFloat spinner_y = std::round((NSHeight(bounds) - kSpinnerSize) / 2);
+   if (favicon_only) {
+     _faviconView.frame =
+         NSMakeRect(std::round((NSWidth(bounds) - kFaviconSize) / 2), favicon_y,
+                    kFaviconSize, kFaviconSize);
++    _spinner.frame =
++        NSMakeRect(std::round((NSWidth(bounds) - kSpinnerSize) / 2), spinner_y,
++                   kSpinnerSize, kSpinnerSize);
+     return;
+   }
+ 
+@@ -483,7 +527,7 @@ double Now() {
+   const CGFloat available =
+       std::max<CGFloat>(0, NSWidth(bounds) - 2 * kTabContentInset);
+   const CGFloat audio_width =
+-      _audioView.hidden ? 0 : kAudioIndicatorSize + kFaviconTitleSpacing;
++      _audioButton.hidden ? 0 : kAudioIndicatorSize + kFaviconTitleSpacing;
+   const CGFloat title_width = std::min<CGFloat>(
+       std::ceil(_titleLabel.cell.cellSize.width),
+       std::max<CGFloat>(0, available - kFaviconSize - kFaviconTitleSpacing -
+@@ -492,13 +536,16 @@ double Now() {
+       kFaviconSize + kFaviconTitleSpacing + title_width + audio_width;
+   CGFloat x = std::round(kTabContentInset + (available - group_width) / 2);
+   _faviconView.frame = NSMakeRect(x, favicon_y, kFaviconSize, kFaviconSize);
++  _spinner.frame = NSMakeRect(
++      x + std::round((kFaviconSize - kSpinnerSize) / 2), spinner_y,
++      kSpinnerSize, kSpinnerSize);
+   x += kFaviconSize + kFaviconTitleSpacing;
+   const CGFloat title_height = _titleLabel.intrinsicContentSize.height;
+   _titleLabel.frame =
+       NSMakeRect(x, std::round((NSHeight(bounds) - title_height) / 2),
+                  title_width, title_height);
+   x += title_width + kFaviconTitleSpacing;
+-  _audioView.frame =
++  _audioButton.frame =
+       NSMakeRect(x, std::round((NSHeight(bounds) - kAudioIndicatorSize) / 2),
+                  kAudioIndicatorSize, kAudioIndicatorSize);
+ }
+@@ -561,12 +608,20 @@ double Now() {
+   CGFloat _pressOffsetInButton;
+   BOOL _dragging;
+   NSUInteger _dragIndex;
++
++  BOOL _alwaysShowTitles;
++  BOOL _incognito;
++  NSTimer* _previewTimer;
++  GalliumTabBarItem* _previewItem;
++  GalliumTabHoverPreviewPanel* _previewPanel;
+ }
+ 
+ @synthesize delegate = _delegate;
+ @synthesize activeTabContentView = _activeTabContentView;
+ @synthesize toolbarColor = _toolbarColor;
+ @synthesize centeringFrameInWindow = _centeringFrameInWindow;
++@synthesize alwaysShowTitles = _alwaysShowTitles;
++@synthesize incognito = _incognito;
+ 
+ - (instancetype)initWithFrame:(NSRect)frame {
+   if ((self = [super initWithFrame:frame])) {
+@@ -616,6 +671,8 @@ double Now() {
+ }
+ 
+ - (void)dealloc {
++  [_previewTimer invalidate];
++  [_previewPanel hide];
+   [self stopAnimating];
+ }
+ 
+@@ -677,8 +734,11 @@ double Now() {
+   [_items insertObject:item atIndex:index];
+   GalliumTabButton* const button = [[GalliumTabButton alloc] initWithItem:item];
+   button.toolbarColor = _toolbarColor;
++  button.alwaysShowTitles = _alwaysShowTitles;
+   button.closeButton.target = self;
+   button.closeButton.action = @selector(closeButtonPressed:);
++  button.audioButton.target = self;
++  button.audioButton.action = @selector(audioButtonPressed:);
+   [_buttons setObject:button forKey:item];
+   [self addSubview:button positioned:NSWindowBelow relativeTo:_activePillView];
+ 
+@@ -748,6 +808,7 @@ double Now() {
+   if (_activeItem == item) {
+     return;
+   }
++  [self cancelPreview];
+   _activeItem = item;
+   for (GalliumTabBarItem* candidate in _items) {
+     [_buttons objectForKey:candidate].active = candidate == item;
+@@ -787,6 +848,27 @@ double Now() {
+   [self updateColorsAnimated:animate];
+ }
+ 
++- (void)setAlwaysShowTitles:(BOOL)alwaysShowTitles {
++  if (_alwaysShowTitles == alwaysShowTitles) {
++    return;
++  }
++  _alwaysShowTitles = alwaysShowTitles;
++  for (GalliumTabBarItem* item in _items) {
++    GalliumTabButton* const button = [_buttons objectForKey:item];
++    button.alwaysShowTitles = alwaysShowTitles;
++    button.needsLayout = YES;
++  }
++  [self updateLayoutAnimated:NO];
++}
++
++- (void)setIncognito:(BOOL)incognito {
++  if (_incognito == incognito) {
++    return;
++  }
++  _incognito = incognito;
++  [self updateColorsAnimated:NO];
++}
++
+ - (void)setCenteringFrameInWindow:(NSRect)centeringFrameInWindow {
+   if (NSEqualRects(_centeringFrameInWindow, centeringFrameInWindow)) {
+     return;
+@@ -810,10 +892,16 @@ double Now() {
+                     colorWithAlphaComponent:capsule_opacity].CGColor, animated);
+   SetLayerColor(_hoverPillLayer, @"backgroundColor",
+                 GetHoveredTabColor(_toolbarColor).CGColor, animated);
++  NSColor* activeBg = _incognito
++                          ? [[NSColor whiteColor] colorWithAlphaComponent:0.15]
++                          : GetActiveTabColor(_toolbarColor);
++  NSColor* activeEdge = _incognito
++                            ? [[NSColor whiteColor] colorWithAlphaComponent:0.20]
++                            : GetActiveTabEdgeColor(_toolbarColor);
+   SetLayerColor(_activePillView.layer, @"backgroundColor",
+-                GetActiveTabColor(_toolbarColor).CGColor, animated);
++                activeBg.CGColor, animated);
+   SetLayerColor(_activePillView.layer, @"borderColor",
+-                GetActiveTabEdgeColor(_toolbarColor).CGColor, animated);
++                activeEdge.CGColor, animated);
+   for (CALayer* separator in _separatorLayers) {
+     SetLayerColor(separator, @"backgroundColor",
+                   GetSeparatorColor(_toolbarColor).CGColor, animated);
+@@ -1187,6 +1275,76 @@ double Now() {
+   _hoveredButton = button;
+   _hoveredButton.hovered = YES;
+   [self applyCurrentFrames];
++  [self schedulePreviewForButton:button];
++}
++
++- (void)schedulePreviewForButton:(GalliumTabButton*)button {
++  [_previewTimer invalidate];
++  _previewTimer = nil;
++  GalliumTabBarItem* const item = button ? button.item : nil;
++  if (!item || item == _activeItem || _dragging || _pressedButton) {
++    [self cancelPreview];
++    return;
++  }
++  if (_previewItem && _previewItem != item) {
++    [self showPreviewForItem:item];
++    return;
++  }
++  __weak GalliumTabBarView* weakSelf = self;
++  _previewTimer =
++      [NSTimer scheduledTimerWithTimeInterval:kHoverPreviewDelay
++                                      repeats:NO
++                                        block:^(NSTimer* timer) {
++                                          GalliumTabBarView* const strongSelf =
++                                              weakSelf;
++                                          if (strongSelf &&
++                                              strongSelf->_hoveredButton.item ==
++                                                  item &&
++                                              !strongSelf->_dragging &&
++                                              item != strongSelf->_activeItem) {
++                                            [strongSelf showPreviewForItem:item];
++                                          }
++                                        }];
++}
++
++- (void)showPreviewForItem:(GalliumTabBarItem*)item {
++  if (![_items containsObject:item]) {
++    return;
++  }
++  _previewItem = item;
++  if ([_delegate respondsToSelector:@selector(tabBarView:willShowPreviewForItem:)]) {
++    [_delegate tabBarView:self willShowPreviewForItem:item];
++  }
++  if (!_previewPanel) {
++    _previewPanel = [[GalliumTabHoverPreviewPanel alloc] init];
++  }
++  const NSRect winRect = [self frameInWindowForItem:item];
++  const NSRect screenRect =
++      self.window ? [self.window convertRectToScreen:winRect] : NSZeroRect;
++  [_previewPanel showForAnchorRectInScreen:screenRect
++                                     title:item.title
++                                      host:item.hostString
++                                 thumbnail:item.thumbnail];
++}
++
++- (void)cancelPreview {
++  [_previewTimer invalidate];
++  _previewTimer = nil;
++  if (_previewItem) {
++    _previewItem = nil;
++    [_previewPanel hide];
++    if ([_delegate respondsToSelector:@selector(tabBarViewDidHidePreview:)]) {
++      [_delegate tabBarViewDidHidePreview:self];
++    }
++  }
++}
++
++- (void)updatePreviewThumbnail:(nullable NSImage*)thumbnail
++                       forItem:(GalliumTabBarItem*)item {
++  item.thumbnail = thumbnail;
++  if (_previewItem == item && _previewPanel) {
++    [_previewPanel updateThumbnail:thumbnail];
++  }
+ }
+ 
+ - (void)mouseMoved:(NSEvent*)event {
+@@ -1201,10 +1359,12 @@ double Now() {
+ - (void)mouseExited:(NSEvent*)event {
+   if (!_pressedButton) {
+     [self setHoveredButton:nil];
++    [self cancelPreview];
+   }
+ }
+ 
+ - (void)mouseDown:(NSEvent*)event {
++  [self cancelPreview];
+   const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+   GalliumTabButton* const button = [self buttonAtPoint:point];
+   if (!button) {
+@@ -1231,6 +1391,18 @@ double Now() {
+     return;
+   }
+   const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  if (_items.count > 1 &&
++      std::abs(point.y - _pressLocation.y) > kDragDetachVerticalThreshold &&
++      [_delegate respondsToSelector:@selector(tabBarView:detachItem:atScreenPoint:)]) {
++    GalliumTabBarItem* const detached = _pressedButton.item;
++    _pressedButton = nil;
++    _dragging = NO;
++    [self updateLayoutAnimated:YES];
++    const NSPoint screenPoint =
++        [self.window convertPointToScreen:event.locationInWindow];
++    [_delegate tabBarView:self detachItem:detached atScreenPoint:screenPoint];
++    return;
++  }
+   if (!_dragging) {
+     if (std::abs(point.x - _pressLocation.x) < kDragThreshold) {
+       return;
+@@ -1342,6 +1514,7 @@ double Now() {
+ }
+ 
+ - (void)closeButtonPressed:(NSButton*)sender {
++  [self cancelPreview];
+   for (GalliumTabBarItem* item in _items) {
+     GalliumTabButton* const button = [_buttons objectForKey:item];
+     if (button.closeButton == sender) {
+@@ -1349,6 +1522,16 @@ double Now() {
+       return;
+     }
+   }
++}
++
++- (void)audioButtonPressed:(NSButton*)sender {
++  for (GalliumTabBarItem* item in _items) {
++    GalliumTabButton* const button = [_buttons objectForKey:item];
++    if (button.audioButton == sender) {
++      [_delegate tabBarView:self toggleMuteForItem:item];
++      return;
++    }
++  }
+ }
+ 
+ - (NSRect)frameInWindowForItem:(GalliumTabBarItem*)item {
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/tab_hover_preview.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COCOA_GALLIUM_TAB_HOVER_PREVIEW_H_
++#define CHROME_BROWSER_UI_COCOA_GALLIUM_TAB_HOVER_PREVIEW_H_
++
++#import <AppKit/AppKit.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++// Safari-style translucent non-activating panel that previews a hovered tab's
++// title, host, and live thumbnail image.
++@interface GalliumTabHoverPreviewPanel : NSObject
++
++- (void)showForAnchorRectInScreen:(NSRect)anchorRect
++                            title:(NSString*)title
++                             host:(nullable NSString*)host
++                        thumbnail:(nullable NSImage*)thumbnail;
++- (void)updateThumbnail:(nullable NSImage*)thumbnail;
++- (void)hide;
++
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif  // CHROME_BROWSER_UI_COCOA_GALLIUM_TAB_HOVER_PREVIEW_H_
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/gallium/tab_hover_preview.mm
+@@ -0,0 +1,144 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/cocoa/gallium/tab_hover_preview.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++namespace {
++
++constexpr CGFloat kPanelWidth = 244.0;
++constexpr CGFloat kPanelHeight = 176.0;
++constexpr CGFloat kCornerRadius = 12.0;
++constexpr CGFloat kAnchorGap = 6.0;
++
++}  // namespace
++
++@implementation GalliumTabHoverPreviewPanel {
++  NSPanel* __strong _panel;
++  NSVisualEffectView* __strong _effectView;
++  NSTextField* __strong _titleLabel;
++  NSTextField* __strong _hostLabel;
++  NSImageView* __strong _thumbnailView;
++}
++
++- (instancetype)init {
++  self = [super init];
++  if (!self) {
++    return nil;
++  }
++  _panel = [[NSPanel alloc]
++      initWithContentRect:NSMakeRect(0, 0, kPanelWidth, kPanelHeight)
++                styleMask:NSWindowStyleMaskBorderless |
++                          NSWindowStyleMaskNonactivatingPanel
++                  backing:NSBackingStoreBuffered
++                    defer:NO];
++  _panel.opaque = NO;
++  _panel.backgroundColor = [NSColor clearColor];
++  _panel.hasShadow = YES;
++  _panel.ignoresMouseEvents = YES;
++  _panel.level = NSPopUpMenuWindowLevel;
++  _panel.collectionBehavior =
++      NSWindowCollectionBehaviorCanJoinAllSpaces |
++      NSWindowCollectionBehaviorTransient;
++
++  _effectView = [[NSVisualEffectView alloc]
++      initWithFrame:NSMakeRect(0, 0, kPanelWidth, kPanelHeight)];
++  _effectView.material = NSVisualEffectMaterialPopover;
++  _effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++  _effectView.state = NSVisualEffectStateActive;
++  _effectView.wantsLayer = YES;
++  _effectView.layer.cornerRadius = kCornerRadius;
++  _effectView.layer.masksToBounds = YES;
++  _effectView.layer.borderWidth = 0.5;
++  _effectView.layer.borderColor =
++      [[NSColor labelColor] colorWithAlphaComponent:0.14].CGColor;
++
++  _titleLabel = [NSTextField labelWithString:@""];
++  _titleLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
++  _titleLabel.textColor = [NSColor labelColor];
++  _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
++  _titleLabel.frame = NSMakeRect(10.0, kPanelHeight - 24.0,
++                                 kPanelWidth - 20.0, 16.0);
++  [_effectView addSubview:_titleLabel];
++
++  _hostLabel = [NSTextField labelWithString:@""];
++  _hostLabel.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
++  _hostLabel.textColor = [NSColor secondaryLabelColor];
++  _hostLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
++  _hostLabel.frame = NSMakeRect(10.0, kPanelHeight - 40.0,
++                                kPanelWidth - 20.0, 14.0);
++  [_effectView addSubview:_hostLabel];
++
++  _thumbnailView = [[NSImageView alloc]
++      initWithFrame:NSMakeRect(8.0, 8.0, kPanelWidth - 16.0,
++                               kPanelHeight - 54.0)];
++  _thumbnailView.imageScaling = NSImageScaleProportionallyUpOrDown;
++  _thumbnailView.wantsLayer = YES;
++  _thumbnailView.layer.cornerRadius = 8.0;
++  _thumbnailView.layer.masksToBounds = YES;
++  _thumbnailView.layer.backgroundColor =
++      [[NSColor labelColor] colorWithAlphaComponent:0.05].CGColor;
++  [_effectView addSubview:_thumbnailView];
++
++  _panel.contentView = _effectView;
++  return self;
++}
++
++- (void)showForAnchorRectInScreen:(NSRect)anchorRect
++                            title:(NSString*)title
++                             host:(nullable NSString*)host
++                        thumbnail:(nullable NSImage*)thumbnail {
++  _titleLabel.stringValue = title ?: @"";
++  _hostLabel.stringValue = host ?: @"";
++  [self updateThumbnail:thumbnail];
++
++  NSScreen* screen = [NSScreen mainScreen];
++  for (NSScreen* candidate in [NSScreen screens]) {
++    if (NSIntersectsRect(candidate.frame, anchorRect)) {
++      screen = candidate;
++      break;
++    }
++  }
++
++  CGFloat x = NSMidX(anchorRect) - kPanelWidth / 2.0;
++  CGFloat y = NSMinY(anchorRect) - kPanelHeight - kAnchorGap;
++  if (screen) {
++    NSRect visible = screen.visibleFrame;
++    x = MAX(NSMinX(visible) + 8.0,
++            MIN(x, NSMaxX(visible) - kPanelWidth - 8.0));
++    if (y < NSMinY(visible) + 8.0) {
++      y = NSMaxY(anchorRect) + kAnchorGap;
++    }
++  }
++
++  [_panel setFrame:NSMakeRect(x, y, kPanelWidth, kPanelHeight) display:YES];
++  if (!_panel.visible) {
++    _panel.alphaValue = 0.0;
++    [_panel orderFront:nil];
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = 0.12;
++      _panel.animator.alphaValue = 1.0;
++    }];
++  }
++}
++
++- (void)updateThumbnail:(nullable NSImage*)thumbnail {
++  if (thumbnail) {
++    _thumbnailView.image = thumbnail;
++    _thumbnailView.imageScaling = NSImageScaleAxesIndependently;
++  } else {
++    _thumbnailView.image = [NSImage imageWithSystemSymbolName:@"globe"
++                                     accessibilityDescription:nil];
++    _thumbnailView.imageScaling = NSImageScaleProportionallyDown;
++  }
++}
++
++- (void)hide {
++  if (_panel.visible) {
++    [_panel orderOut:nil];
++  }
++}
++
++@end
+--- a/chrome/browser/ui/gallium/gallium_layout_state_controller.cc
++++ b/chrome/browser/ui/gallium/gallium_layout_state_controller.cc
+@@ -22,7 +22,9 @@ GalliumLayoutStateController::GalliumLay
+   pref_change_registrar_.Init(pref_service_);
+ 
+   pref_change_registrar_.AddMultiple(
+-      {prefs::kGalliumLayout, prefs::kGalliumZenMode},
++      {prefs::kGalliumLayout, prefs::kGalliumZenMode,
++       prefs::kGalliumSafariSeparateTabBar, prefs::kGalliumSafariColorInTabBar,
++       prefs::kGalliumSafariAlwaysShowTitles},
+       base::BindRepeating(&GalliumLayoutStateController::NotifyStateChanged,
+                           base::Unretained(this)));
+ }
+@@ -55,6 +57,18 @@ bool GalliumLayoutStateController::IsSaf
+   return GetBrowserLayout() == GalliumLayoutType::kSafari;
+ }
+ 
++bool GalliumLayoutStateController::IsSafariSeparateTabBar() const {
++  return pref_service_->GetBoolean(prefs::kGalliumSafariSeparateTabBar);
++}
++
++bool GalliumLayoutStateController::ShouldShowColorInTabBar() const {
++  return pref_service_->GetBoolean(prefs::kGalliumSafariColorInTabBar);
++}
++
++bool GalliumLayoutStateController::ShouldAlwaysShowTabTitles() const {
++  return pref_service_->GetBoolean(prefs::kGalliumSafariAlwaysShowTitles);
++}
++
+ bool GalliumLayoutStateController::HasToolbarTabStrip() const {
+   return IsCompactLayout() || IsSafariLayout();
+ }
+--- a/chrome/browser/ui/gallium/gallium_layout_state_controller.h
++++ b/chrome/browser/ui/gallium/gallium_layout_state_controller.h
+@@ -52,6 +52,9 @@ class GalliumLayoutStateController {
+   bool IsVerticalLayout() const;
+   bool IsDynamicLayout() const;
+   bool IsSafariLayout() const;
++  bool IsSafariSeparateTabBar() const;
++  bool ShouldShowColorInTabBar() const;
++  bool ShouldAlwaysShowTabTitles() const;
+   bool IsZenModeEnabled() const;
+ 
+   // Returns true if the tab strip lives inside the toolbar row.
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -42,6 +42,9 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterIntegerPref(prefs::kGalliumLayout,
+                                 std::to_underlying(default_layout));
+   registry->RegisterBooleanPref(prefs::kGalliumVerticalRightAligned, false);
++  registry->RegisterBooleanPref(prefs::kGalliumSafariSeparateTabBar, false);
++  registry->RegisterBooleanPref(prefs::kGalliumSafariColorInTabBar, true);
++  registry->RegisterBooleanPref(prefs::kGalliumSafariAlwaysShowTitles, false);
+   registry->RegisterBooleanPref(prefs::kGalliumZenMode, false);
+   registry->RegisterBooleanPref(prefs::kGalliumZenModeSidebarPinned, false);
+   registry->RegisterBooleanPref(prefs::kGalliumZenModeTopChromePinned, false);
+--- a/chrome/browser/ui/views/download/BUILD.gn
++++ b/chrome/browser/ui/views/download/BUILD.gn
+@@ -105,7 +105,10 @@ source_set("download") {
+       "//ui/strings:ui_strings_grit",
+     ]
+     if (is_mac) {
+-      deps += [ "//chrome/browser/ui:fullscreen_util_mac" ]
++      deps += [
++        "//chrome/browser/ui:fullscreen_util_mac",
++        "//chrome/browser/ui/views/gallium:appkit_toolbar_host",
++      ]
+     }
+   }
+ }
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -65,6 +65,7 @@ DEFINE_USER_DATA(DownloadToolbarUIContro
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/fullscreen_util_mac.h"
++#include "chrome/browser/ui/views/gallium/appkit_toolbar_host.h"
+ #endif
+ 
+ namespace {
+@@ -143,20 +144,20 @@ void DownloadToolbarUIController::TearDo
+ }
+ 
+ void DownloadToolbarUIController::Show() {
+-  auto* container = GetPinnedToolbarActions(browser_view_);
+-  if (!container) {
+-    return;
++  is_display_visible_ = true;
++  if (auto* container = GetPinnedToolbarActions(browser_view_)) {
++    container->ShowActionEphemerallyInToolbar(kActionShowDownloads, true);
+   }
+-  container->ShowActionEphemerallyInToolbar(kActionShowDownloads, true);
++  on_state_changed_callbacks_.Notify();
+ }
+ 
+ void DownloadToolbarUIController::Hide() {
++  is_display_visible_ = false;
+   HideDetails();
+-  auto* container = GetPinnedToolbarActions(browser_view_);
+-  if (!container) {
+-    return;
++  if (auto* container = GetPinnedToolbarActions(browser_view_)) {
++    container->ShowActionEphemerallyInToolbar(kActionShowDownloads, false);
+   }
+-  container->ShowActionEphemerallyInToolbar(kActionShowDownloads, false);
++  on_state_changed_callbacks_.Notify();
+ }
+ 
+ bool DownloadToolbarUIController::IsShowing() const {
+@@ -227,6 +228,7 @@ void DownloadToolbarUIController::Update
+     UpdateIcon();
+     redraw_progress_soon_ = false;
+   }
++  on_state_changed_callbacks_.Notify();
+ }
+ 
+ void DownloadToolbarUIController::AnnounceAccessibleAlertNow(
+@@ -285,6 +287,12 @@ void DownloadToolbarUIController::OpenSe
+ // we do not show the partial view. If the partial view is already showing,
+ // there is nothing to do here, the controller should update the partial view.
+ void DownloadToolbarUIController::ShowDetails() {
++#if BUILDFLAG(IS_MAC)
++  if (browser_view_ && gallium::AppKitToolbarHost::From(browser_view_->browser())) {
++    on_state_changed_callbacks_.Notify();
++    return;
++  }
++#endif
+   if (bubble_delegate_ || pending_bubble_) {
+     return;
+   }
+@@ -319,6 +327,13 @@ void DownloadToolbarUIController::OnOffl
+   if (bubble_contents_ && primary_view_mode_ == DownloadBubbleMode::kComplete) {
+     bubble_contents_->info().UpdateModels(GetPrimaryViewModels());
+   }
++  on_state_changed_callbacks_.Notify();
++}
++
++base::CallbackListSubscription
++DownloadToolbarUIController::RegisterOnStateChanged(
++    base::RepeatingClosure callback) {
++  return on_state_changed_callbacks_.Add(std::move(callback));
+ }
+ 
+ void DownloadToolbarUIController::UpdateIcon() {
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
+@@ -230,6 +230,17 @@ class DownloadToolbarUIController
+   // DownloadBubbleRowListViewInfoObserver:
+   void OnAnyRowRemoved() override;
+ 
++ public:
++  base::CallbackListSubscription RegisterOnStateChanged(
++      base::RepeatingClosure callback);
++  ProgressInfo GetProgressInfo() const { return progress_info_; }
++  IconActive GetIconActive() const { return active_; }
++  bool IsDisplayVisible() const { return is_display_visible_; }
++  DownloadBubbleUIController* GetBubbleController() const {
++    return bubble_controller_.get();
++  }
++
++ private:
+   raw_ptr<BrowserView> browser_view_;
+   DownloadBubbleMode primary_view_mode_ = DownloadBubbleMode::kComplete;
+   raw_ptr<actions::ActionItem> action_item_ = nullptr;
+@@ -306,6 +317,9 @@ class DownloadToolbarUIController
+ 
+   std::unique_ptr<BubbleCloser> bubble_closer_;
+ 
++  bool is_display_visible_ = false;
++  base::RepeatingClosureList on_state_changed_callbacks_;
++
+   ui::ScopedUnownedUserData<DownloadToolbarUIController>
+       scoped_unowned_user_data_;
+ 
+--- a/chrome/browser/ui/views/extensions/BUILD.gn
++++ b/chrome/browser/ui/views/extensions/BUILD.gn
+@@ -900,6 +900,9 @@ source_set("extension_popup_impl") {
+     "//ui/gfx/geometry",
+     "//ui/views",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/gallium:appkit_toolbar_host" ]
++  }
+   if (use_aura) {
+     deps += [
+       "//ui/aura",
+--- a/chrome/browser/ui/views/extensions/extension_popup.cc
++++ b/chrome/browser/ui/views/extensions/extension_popup.cc
+@@ -41,6 +41,8 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "base/message_loop/message_pump_apple.h"
++#include "chrome/browser/ui/views/gallium/appkit_toolbar_host.h"
++#include "ui/display/screen.h"
+ #endif
+ 
+ constexpr gfx::Size ExtensionPopup::kMinSize;
+@@ -199,15 +201,51 @@ gfx::Size ExtensionPopup::GetMaxBounds()
+ #endif
+ 
+   gfx::Size max_size = kMaxSize;
++#if BUILDFLAG(IS_MAC)
++  std::optional<gfx::Rect> appkit_rect;
++  if (browser_) {
++    if (auto* appkit_host = gallium::AppKitToolbarHost::From(browser_)) {
++      appkit_rect = host_
++                        ? appkit_host->GetExtensionAnchorRect(host_->extension_id())
++                        : std::nullopt;
++    }
++  }
++  if (appkit_rect) {
++    const gfx::Rect screen_rect =
++        display::Screen::Get()->GetDisplayMatching(*appkit_rect).work_area();
++    max_size.SetToMin(BubbleDialogDelegate::GetAvailableSpaceToPlaceBubble(
++        arrow(), *appkit_rect, screen_rect));
++  } else {
++    max_size.SetToMin(
++        BubbleDialogDelegate::GetMaxAvailableScreenSpaceToPlaceBubble(
++            GetAnchor(), arrow(), adjust_if_offscreen(),
++            views::BubbleFrameView::PreferredArrowAdjustment::kMirror));
++  }
++#else
+   max_size.SetToMin(
+       BubbleDialogDelegate::GetMaxAvailableScreenSpaceToPlaceBubble(
+           GetAnchor(), arrow(), adjust_if_offscreen(),
+           views::BubbleFrameView::PreferredArrowAdjustment::kMirror));
++#endif
+   max_size.SetToMax(kMinSize);
+ 
+   return max_size;
+ }
+ 
++gfx::Rect ExtensionPopup::GetAnchorRect() const {
++#if BUILDFLAG(IS_MAC)
++  if (browser_ && host_) {
++    if (auto* appkit_host = gallium::AppKitToolbarHost::From(browser_)) {
++      if (auto rect =
++              appkit_host->GetExtensionAnchorRect(host_->extension_id())) {
++        return *rect;
++      }
++    }
++  }
++#endif
++  return views::BubbleDialogDelegateView::GetAnchorRect();
++}
++
+ void ExtensionPopup::OnExtensionUnloaded(
+     content::BrowserContext* browser_context,
+     const extensions::Extension* extension,
+--- a/chrome/browser/ui/views/extensions/extension_popup.h
++++ b/chrome/browser/ui/views/extensions/extension_popup.h
+@@ -78,6 +78,7 @@ class ExtensionPopup : public views::Bub
+       const views::SizeBounds& available_size) const override;
+   void AddedToWidget() override;
+   views::View* GetInitiallyFocusedView() override;
++  gfx::Rect GetAnchorRect() const override;
+ 
+   // views::WidgetObserver:
+   void OnWidgetDestroying(views::Widget* widget) override;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -34,11 +34,13 @@
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
+ #include "chrome/browser/ui/views/frame/browser_native_widget.h"
++#include "chrome/browser/ui/views/frame/browser_native_widget_mac.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/frame/caption_button_placeholder_container.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #import "chrome/browser/ui/views/gallium/fullscreen_window_controls_mac.h"
++#include "chrome/browser/ui/views/gallium/appkit_toolbar_host.h"
+ #include "chrome/browser/ui/views/gallium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/gallium/safari_tab_bar.h"
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+@@ -307,6 +309,10 @@ void BrowserFrameViewMac::UpdateFullscre
+ 
+   // Re-layout if toolbar style changes in fullscreen mode.
+   if (browser_widget()->IsFullscreen()) {
++    if (auto* native_widget = static_cast<BrowserNativeWidgetMac*>(
++            browser_widget()->native_widget())) {
++      native_widget->UpdateAppKitToolbar();
++    }
+     GetBrowserView()->DeprecatedLayoutImmediately();
+   }
+ }
+@@ -391,7 +397,9 @@ void BrowserFrameViewMac::SetCaptionButt
+ 
+ bool BrowserFrameViewMac::ShouldUseGalliumFullscreenWindowControls() const {
+   const auto* browser_view = GetBrowserView();
+-  return browser_view->GetIsNormalType() && browser_view->IsFullscreen();
++  return browser_view->GetIsNormalType() && browser_view->IsFullscreen() &&
++         !gallium::AppKitToolbarHost::From(
++             const_cast<BrowserWindowInterface*>(browser_view->browser()));
+ }
+ 
+ void BrowserFrameViewMac::UpdateGalliumFullscreenWindowControls() {
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -33,6 +33,7 @@
+ #import "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.h"
+ #import "chrome/browser/ui/cocoa/touchbar/browser_window_touch_bar_controller.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/fullscreen_util_mac.h"
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/lens/lens_overlay_entry_point_controller.h"
+@@ -270,7 +271,10 @@ void BrowserNativeWidgetMac::OnFocusWind
+ 
+ void BrowserNativeWidgetMac::OnWindowFullscreenTransitionStart() {
+   if (browser_view_) {
+-    appkit_toolbar_.reset();
++    if (fullscreen_utils::IsInContentFullscreen(browser_view_->browser()) ||
++        browser_view_->IsZenModeEnabledForLayout()) {
++      appkit_toolbar_.reset();
++    }
+     browser_view_->FullscreenStateChanging();
+   }
+ }
+@@ -698,6 +702,7 @@ void BrowserNativeWidgetMac::OnWidgetIni
+     layout_subscription_ = layout->RegisterOnStateChanged(base::BindRepeating(
+         [](BrowserNativeWidgetMac* widget, GalliumLayoutStateController*) {
+           widget->UpdateAppKitToolbar();
++          widget->UpdateToolbarGlass();
+         }, base::Unretained(this)));
+   }
+   UpdateAppKitToolbar();
+@@ -869,7 +874,8 @@ void BrowserNativeWidgetMac::UpdateAppKi
+   NSWindow* window = GetNSWindowHost() ? GetNSWindowHost()->GetInProcessNSWindow() : nil;
+   const bool show = browser_view_ && window &&
+       gallium::UsesAppKitToolbar(browser_view_->browser()) &&
+-      !browser_view_->IsFullscreen() && !browser_view_->IsZenModeEnabledForLayout();
++      !fullscreen_utils::IsInContentFullscreen(browser_view_->browser()) &&
++      !browser_view_->IsZenModeEnabledForLayout();
+   if (show == static_cast<bool>(appkit_toolbar_)) {
+     return;
+   }
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -1700,7 +1700,14 @@ gfx::Rect BrowserViewTabbedLayoutImpl::C
+       needs_exclusion = false;
+     }
+     auto* browser_view = views::AsViewClass<BrowserView>(views().browser_view.get());
+-    const bool native_toolbar = browser_view && gallium::AppKitToolbarHost::From(browser_view->browser());
++    auto* appkit_host = browser_view
++                            ? gallium::AppKitToolbarHost::From(browser_view->browser())
++                            : nullptr;
++    const bool native_toolbar = appkit_host != nullptr;
++    if (native_toolbar && toolbar_visible && toolbar_bounds.height() > 0) {
++      params.SetTop(toolbar_bounds.bottom() +
++                    appkit_host->GetExtraToolbarHeight());
++    }
+     layout.AddChild(views().toolbar, toolbar_bounds,
+                     toolbar_visible && !native_toolbar && toolbar_bounds.height() > 0);
+   }
+--- a/chrome/browser/ui/views/gallium/BUILD.gn
++++ b/chrome/browser/ui/views/gallium/BUILD.gn
+@@ -138,29 +138,43 @@ if (is_mac) {
+       "//chrome/browser/ui/location_bar",
+       "//chrome/browser/ui/omnibox",
+       "//chrome/browser/ui/tabs:tab_strip_model_observer",
++      "//chrome/browser/ui/toolbar",
+       "//chrome/browser/ui/views/tabs/tab",
+       "//skia",
+       "//ui/gfx/range",
+     ]
+     deps = [
+       "//chrome/app:command_ids",
++      "//chrome/browser/download/bubble",
++      "//chrome/browser/extensions",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/ui:browser_command_controller",
+       "//chrome/browser/ui:browser_commands",
++      "//chrome/browser/ui:chrome_pages",
+       "//chrome/browser/ui/browser_window",
+       "//chrome/browser/ui/cocoa/gallium",
++      "//chrome/browser/ui/download",
++      "//chrome/browser/ui/extensions",
++      "//chrome/browser/ui/gallium:gallium_layout_state_controller",
+       "//chrome/browser/ui/tabs",
+       "//chrome/browser/ui/tabs:tab_menu",
+       "//chrome/browser/ui/tabs:tab_strip",
+-      "//chrome/browser/ui/toolbar",
++      "//chrome/browser/ui/thumbnails",
++      "//chrome/browser/ui/views/download",
++      "//chrome/browser/ui/views/extensions:extensions_toolbar_desktop",
+       "//chrome/browser/ui/views/frame:browser_view_header",
+       "//chrome/browser/ui/views/omnibox",
++      "//chrome/browser/ui/views/toolbar",
++      "//chrome/common:constants",
++      "//components/download/public/common:public",
+       "//components/omnibox/browser",
++      "//components/prefs",
+       "//components/search_engines",
+       "//components/security_state/core",
+       "//components/tabs:public",
+       "//components/zoom",
+       "//content/public/browser",
++      "//extensions/common",
+       "//third_party/blink/public/common:headers",
+       "//ui/base",
+       "//ui/color",
+@@ -169,5 +183,6 @@ if (is_mac) {
+       "//ui/menus",
+       "//url",
+     ]
++    frameworks = [ "UniformTypeIdentifiers.framework" ]
+   }
+ }
+--- a/chrome/browser/ui/views/gallium/appkit_toolbar_host.cc
++++ b/chrome/browser/ui/views/gallium/appkit_toolbar_host.cc
+@@ -52,4 +52,22 @@ AppKitToolbarHost::AppKitToolbarHost(Bro
+ 
+ AppKitToolbarHost::~AppKitToolbarHost() = default;
+ 
++int AppKitToolbarHost::GetExtraToolbarHeight() const {
++  return 0;
++}
++
++std::optional<gfx::Rect> AppKitToolbarHost::GetExtensionAnchorRect(
++    const std::string& action_id) const {
++  return std::nullopt;
++}
++
++std::optional<gfx::Rect> AppKitToolbarHost::GetExtensionsButtonAnchorRect()
++    const {
++  return std::nullopt;
++}
++
++void AppKitToolbarHost::RunToolbarCustomizationPalette() {}
++
++void AppKitToolbarHost::SetSidebarOpen(bool open) {}
++
+ }  // namespace gallium
+--- a/chrome/browser/ui/views/gallium/appkit_toolbar_host.h
++++ b/chrome/browser/ui/views/gallium/appkit_toolbar_host.h
+@@ -5,7 +5,11 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_GALLIUM_APPKIT_TOOLBAR_HOST_H_
+ #define CHROME_BROWSER_UI_VIEWS_GALLIUM_APPKIT_TOOLBAR_HOST_H_
+ 
++#import <optional>
++#include <string>
++
+ #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
++#include "ui/gfx/geometry/rect.h"
+ 
+ class BrowserWindowInterface;
+ class LocationBar;
+@@ -31,6 +35,12 @@ class AppKitToolbarHost {
+ 
+   // The location bar of the address field in the active tab.
+   virtual LocationBar* GetLocationBar() = 0;
++  virtual int GetExtraToolbarHeight() const;
++  virtual std::optional<gfx::Rect> GetExtensionAnchorRect(
++      const std::string& action_id) const;
++  virtual std::optional<gfx::Rect> GetExtensionsButtonAnchorRect() const;
++  virtual void RunToolbarCustomizationPalette();
++  virtual void SetSidebarOpen(bool open);
+ 
+  protected:
+   explicit AppKitToolbarHost(BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/views/gallium/appkit_toolbar_mac.h
++++ b/chrome/browser/ui/views/gallium/appkit_toolbar_mac.h
+@@ -8,24 +8,40 @@
+ #import <AppKit/AppKit.h>
+ 
+ #include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
+ #include "chrome/browser/command_observer.h"
++#include "chrome/browser/download/download_ui_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "chrome/browser/ui/thumbnails/thumbnail_image.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
+ #include "chrome/browser/ui/views/gallium/appkit_toolbar_host.h"
+ #include "chrome/browser/ui/views/tabs/tab/tab_context_menu_controller.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/geometry/rect.h"
+ 
+ @class GalliumAppKitToolbarBridge;
+ @class GalliumBrowserToolbarController;
++@class GalliumDownloadEntry;
++@class GalliumDownloadsPopover;
++@class GalliumExtensionEntry;
++@class GalliumExtensionsPopover;
+ @class GalliumPageMenu;
++@class GalliumSeparateTabBarView;
+ @class GalliumTabBarItem;
+ @class GalliumTabBarView;
+ @class GalliumUnifiedFieldView;
+ @class MenuControllerCocoa;
+ 
+ class AppKitLocationBar;
++class BackForwardMenuModel;
+ class BrowserView;
+ 
+ namespace tabs {
+@@ -33,16 +49,18 @@ class TabInterface;
+ }
+ 
+ namespace ui {
+-class SimpleMenuModel;
++class MenuModel;
+ }
+ 
+ // Gallium's toolbar in the Safari layout: an NSToolbar like Safari's, with the
+-// tab bar and the address field drawn by AppKit. It keeps the tab bar in sync
+-// with the browser's tabs and turns clicks into browser commands.
++// tab bar, separate tab bar accessory, downloads, extensions, and Smart Search
++// field rendered in AppKit. Keeps tabs, extensions, downloads, and menus synced
++// with Chromium state.
+ class AppKitToolbarMac : public gallium::AppKitToolbarHost,
+                          public TabStripModelObserver,
+                          public CommandObserver,
+-                         public TabContextMenuController::Delegate {
++                         public TabContextMenuController::Delegate,
++                         public ToolbarActionsModel::Observer {
+  public:
+   AppKitToolbarMac(BrowserView* browser_view, NSWindow* window);
+   AppKitToolbarMac(const AppKitToolbarMac&) = delete;
+@@ -55,6 +73,12 @@ class AppKitToolbarMac : public gallium:
+ 
+   // gallium::AppKitToolbarHost:
+   LocationBar* GetLocationBar() override;
++  int GetExtraToolbarHeight() const override;
++  std::optional<gfx::Rect> GetExtensionAnchorRect(
++      const std::string& action_id) const override;
++  std::optional<gfx::Rect> GetExtensionsButtonAnchorRect() const override;
++  void RunToolbarCustomizationPalette() override;
++  void SetSidebarOpen(bool open) override;
+ 
+   // Toolbar actions.
+   void ToggleSidebar();
+@@ -62,14 +86,33 @@ class AppKitToolbarMac : public gallium:
+   void GoForward();
+   void NewTab();
+   void ShowTabOverview();
++  NSMenu* GetBackMenu();
++  NSMenu* GetForwardMenu();
+   NSArray* GetItemsToShare();
+ 
++  // Downloads & Extensions toolbar actions.
++  void ToggleDownloads(NSView* anchor_view);
++  void OpenDownload(const std::string& identifier);
++  void ShowDownloadInFinder(const std::string& identifier);
++  void CancelOrRetryDownload(const std::string& identifier);
++  void ClearDownloads();
++  void ShowAllDownloads();
++
++  void ToggleExtensions(NSView* anchor_view);
++  void ActivateExtension(const std::string& action_id, NSView* anchor_view);
++  void TogglePinExtension(const std::string& action_id);
++  NSMenu* GetContextMenuForExtension(const std::string& action_id);
++  void ManageExtensions();
++
+   // Tab bar actions.
+   void SelectTab(int64_t identifier);
+   void CloseTab(int64_t identifier);
+   void MoveTab(int64_t identifier, int index);
++  void DetachTab(int64_t identifier, NSPoint screen_point);
+   void ToggleMute(int64_t identifier);
+   NSMenu* GetMenuForTab(int64_t identifier);
++  void WillShowTabPreview(int64_t identifier);
++  void DidHideTabPreview();
+ 
+   // Address field buttons.
+   void ShowPageMenu(NSButton* button);
+@@ -103,33 +146,68 @@ class AppKitToolbarMac : public gallium:
+   bool GetContextMenuAccelerator(int command_id,
+                                  ui::Accelerator* accelerator) override;
+ 
++  // ToolbarActionsModel::Observer:
++  void OnToolbarActionAdded(
++      const ToolbarActionsModel::ActionId& id) override;
++  void OnToolbarActionRemoved(
++      const ToolbarActionsModel::ActionId& id) override;
++  void OnToolbarActionUpdated(
++      const ToolbarActionsModel::ActionId& id) override;
++  void OnToolbarModelInitialized() override;
++  void OnToolbarPinnedActionsChanged() override;
++
+  private:
+   TabStripModel* tab_strip_model() const;
+   tabs::TabInterface* GetTab(int64_t identifier) const;
+ 
+-  // Makes the tab bar show the browser's tabs, in their order.
+   void SyncTabs();
+-
+-  // Shows the tab's title, favicon and pinned state.
+   void UpdateItem(GalliumTabBarItem* item, tabs::TabInterface* tab);
+-
+-  // Shows the active tab's loading state in the address field.
+   void UpdateActiveTabState();
++  void SyncLayoutPreferences();
++  void SyncExtensions();
++  void SyncDownloads();
++  DownloadUIModel* FindDownloadModel(const std::string& identifier) const;
++  std::optional<gfx::Rect> ScreenRectForView(NSView* view) const;
++  NSMenu* BuildHistoryMenu(bool backward);
++  void OnThumbnailImageAvailable(int64_t identifier, gfx::ImageSkia image);
+ 
+   NSImage* GetFavicon(tabs::TabInterface* tab) const;
+ 
+   raw_ptr<BrowserView> browser_view_;
++  NSWindow* __weak window_;
+   GalliumBrowserToolbarController* __strong toolbar_controller_;
+   GalliumTabBarView* __strong tab_bar_;
++  GalliumSeparateTabBarView* __strong separate_tab_bar_;
++  NSTitlebarAccessoryViewController* __strong separate_accessory_;
+   GalliumUnifiedFieldView* __strong field_;
+   GalliumAppKitToolbarBridge* __strong bridge_;
+   NSMutableDictionary<NSNumber*, GalliumTabBarItem*>* __strong items_;
+   std::unique_ptr<AppKitLocationBar> location_bar_;
++  bool separate_tab_bar_mode_ = false;
++  bool incognito_ = false;
+ 
+-  // The menus while they are open.
++  // Popovers & menus while open.
+   std::unique_ptr<TabContextMenuController> tab_context_menu_controller_;
++  std::unique_ptr<BackForwardMenuModel> history_menu_model_;
+   MenuControllerCocoa* __strong menu_controller_;
++  MenuControllerCocoa* __strong extension_menu_controller_;
+   GalliumPageMenu* __strong page_menu_;
++  GalliumDownloadsPopover* __strong downloads_popover_;
++  GalliumExtensionsPopover* __strong extensions_popover_;
++
++  // Active download snapshot backing GalliumDownloadsPopover actions.
++  std::vector<DownloadUIModel::DownloadUIModelPtr> download_models_;
++  std::set<std::string> cleared_download_ids_;
++
++  // Active thumbnail subscription while hovering an inactive tab.
++  int64_t preview_identifier_ = 0;
++  std::unique_ptr<ThumbnailImage::Subscription> thumbnail_subscription_;
++
++  base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
++      actions_model_observation_{this};
++  std::vector<base::CallbackListSubscription> action_icon_subscriptions_;
++  base::CallbackListSubscription layout_subscription_;
++  base::CallbackListSubscription download_subscription_;
+ 
+   base::WeakPtrFactory<AppKitToolbarMac> weak_ptr_factory_{this};
+ };
+--- a/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
++++ b/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+@@ -4,24 +4,42 @@
+ 
+ #import "chrome/browser/ui/views/gallium/appkit_toolbar_mac.h"
+ 
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++#include <algorithm>
+ #include <cmath>
+ #include <utility>
+ #include <vector>
+ 
++#include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
++#include "chrome/browser/download/download_commands.h"
++#include "chrome/browser/extensions/extension_context_menu_model.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/chrome_pages.h"
+ #import "chrome/browser/ui/cocoa/gallium/browser_toolbar.h"
++#import "chrome/browser/ui/cocoa/gallium/downloads_popover.h"
++#import "chrome/browser/ui/cocoa/gallium/extensions_popover.h"
+ #import "chrome/browser/ui/cocoa/gallium/page_menu.h"
++#import "chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.h"
+ #import "chrome/browser/ui/cocoa/gallium/tab_bar_view.h"
+ #import "chrome/browser/ui/cocoa/gallium/unified_field.h"
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/gallium/gallium_layout_state_controller.h"
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_menu_model.h"
+ #include "chrome/browser/ui/tabs/tab_menu_model_delegate.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
++#include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
++#include "chrome/browser/ui/toolbar/back_forward_menu_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/tab_overview.h"
+ #import "chrome/browser/ui/views/gallium/appkit_location_bar_mac.h"
+@@ -45,9 +63,16 @@
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/widget/widget.h"
+ 
+-// Passes the AppKit toolbar's actions to the C++ toolbar.
++namespace {
++constexpr CGFloat kSeparateTabBarHeight = 32.0;
++}
++
++// Passes AppKit toolbar, tab bar, download, extension, and field actions to
++// AppKitToolbarMac.
+ @interface GalliumAppKitToolbarBridge
+     : NSObject <GalliumBrowserToolbarDelegate,
++                GalliumDownloadsPopoverDelegate,
++                GalliumExtensionsPopoverDelegate,
+                 GalliumTabBarViewDelegate,
+                 GalliumUnifiedFieldDelegate>
+ - (instancetype)initWithToolbar:(AppKitToolbarMac*)toolbar;
+@@ -102,17 +127,107 @@
+ }
+ 
+ - (NSMenu*)browserToolbarBackMenu {
+-  return nil;
++  return _toolbar ? _toolbar->GetBackMenu() : nil;
+ }
+ 
+ - (NSMenu*)browserToolbarForwardMenu {
+-  return nil;
++  return _toolbar ? _toolbar->GetForwardMenu() : nil;
+ }
+ 
+ - (NSArray*)browserToolbarItemsToShare {
+   return _toolbar ? _toolbar->GetItemsToShare() : @[];
+ }
+ 
++- (void)browserToolbarToggleDownloads:(NSView*)anchorView {
++  if (_toolbar) {
++    _toolbar->ToggleDownloads(anchorView);
++  }
++}
++
++- (void)browserToolbarToggleExtensions:(NSView*)anchorView {
++  if (_toolbar) {
++    _toolbar->ToggleExtensions(anchorView);
++  }
++}
++
++- (void)browserToolbarActivateExtension:(NSString*)actionId
++                             anchorView:(NSView*)anchorView {
++  if (_toolbar && actionId) {
++    _toolbar->ActivateExtension(base::SysNSStringToUTF8(actionId), anchorView);
++  }
++}
++
++- (NSMenu*)browserToolbarContextMenuForExtension:(NSString*)actionId {
++  return (_toolbar && actionId)
++             ? _toolbar->GetContextMenuForExtension(
++                   base::SysNSStringToUTF8(actionId))
++             : nil;
++}
++
++// GalliumDownloadsPopoverDelegate:
++
++- (void)downloadsPopover:(id)popover openEntry:(GalliumDownloadEntry*)entry {
++  if (_toolbar && entry.identifier) {
++    _toolbar->OpenDownload(base::SysNSStringToUTF8(entry.identifier));
++  }
++}
++
++- (void)downloadsPopover:(id)popover
++       showInFinderEntry:(GalliumDownloadEntry*)entry {
++  if (_toolbar && entry.identifier) {
++    _toolbar->ShowDownloadInFinder(base::SysNSStringToUTF8(entry.identifier));
++  }
++}
++
++- (void)downloadsPopover:(id)popover
++      cancelOrRetryEntry:(GalliumDownloadEntry*)entry {
++  if (_toolbar && entry.identifier) {
++    _toolbar->CancelOrRetryDownload(base::SysNSStringToUTF8(entry.identifier));
++  }
++}
++
++- (void)downloadsPopoverClearAll:(id)popover {
++  if (_toolbar) {
++    _toolbar->ClearDownloads();
++  }
++}
++
++- (void)downloadsPopoverShowAll:(id)popover {
++  if (_toolbar) {
++    _toolbar->ShowAllDownloads();
++  }
++}
++
++// GalliumExtensionsPopoverDelegate:
++
++- (void)extensionsPopover:(id)popover
++        activateExtension:(GalliumExtensionEntry*)entry {
++  if (_toolbar && entry.actionId) {
++    _toolbar->ActivateExtension(base::SysNSStringToUTF8(entry.actionId), nil);
++  }
++}
++
++- (void)extensionsPopover:(id)popover
++       togglePinExtension:(GalliumExtensionEntry*)entry {
++  if (_toolbar && entry.actionId) {
++    _toolbar->TogglePinExtension(base::SysNSStringToUTF8(entry.actionId));
++  }
++}
++
++- (NSMenu*)extensionsPopover:(id)popover
++     contextMenuForExtension:(GalliumExtensionEntry*)entry {
++  return (_toolbar && entry.actionId)
++             ? _toolbar->GetContextMenuForExtension(
++                   base::SysNSStringToUTF8(entry.actionId))
++             : nil;
++}
++
++- (void)extensionsPopoverManageExtensions:(id)popover {
++  if (_toolbar) {
++    _toolbar->ManageExtensions();
++  }
++}
++
+ // GalliumTabBarViewDelegate:
+ 
+ - (void)tabBarView:(GalliumTabBarView*)tabBarView
+@@ -153,8 +268,28 @@
+     didMoveActiveTabToFrame:(NSRect)frame {
+ }
+ 
+-// GalliumUnifiedFieldDelegate, for the buttons in the address field. The
+-// location bar handles the editing.
++- (void)tabBarView:(GalliumTabBarView*)tabBarView
++        detachItem:(GalliumTabBarItem*)item
++     atScreenPoint:(NSPoint)screenPoint {
++  if (_toolbar) {
++    _toolbar->DetachTab(item.identifier, screenPoint);
++  }
++}
++
++- (void)tabBarView:(GalliumTabBarView*)tabBarView
++    willShowPreviewForItem:(GalliumTabBarItem*)item {
++  if (_toolbar) {
++    _toolbar->WillShowTabPreview(item.identifier);
++  }
++}
++
++- (void)tabBarViewDidHidePreview:(GalliumTabBarView*)tabBarView {
++  if (_toolbar) {
++    _toolbar->DidHideTabPreview();
++  }
++}
++
++// GalliumUnifiedFieldDelegate:
+ 
+ - (void)unifiedFieldDidBeginEditing:(GalliumUnifiedFieldView*)field {
+ }
+@@ -218,12 +353,21 @@
+ 
+ AppKitToolbarMac::AppKitToolbarMac(BrowserView* browser_view, NSWindow* window)
+     : gallium::AppKitToolbarHost(browser_view->browser()),
+-      browser_view_(browser_view) {
++      browser_view_(browser_view),
++      window_(window) {
+   items_ = [NSMutableDictionary dictionary];
+   bridge_ = [[GalliumAppKitToolbarBridge alloc] initWithToolbar:this];
+ 
+   tab_bar_ = [[GalliumTabBarView alloc] initWithFrame:NSMakeRect(0, 0, 600, 36)];
+   tab_bar_.delegate = bridge_;
++
++  separate_tab_bar_ = [[GalliumSeparateTabBarView alloc]
++      initWithFrame:NSMakeRect(0, 0, 800, kSeparateTabBarHeight)];
++  separate_tab_bar_.delegate = bridge_;
++  separate_accessory_ = [[NSTitlebarAccessoryViewController alloc] init];
++  separate_accessory_.layoutAttribute = NSLayoutAttributeBottom;
++  separate_accessory_.view = separate_tab_bar_;
++
+   field_ = [[GalliumUnifiedFieldView alloc] initWithFrame:NSZeroRect];
+   tab_bar_.activeTabContentView = field_;
+ 
+@@ -239,19 +383,44 @@ AppKitToolbarMac::AppKitToolbarMac(Brows
+                                                          delegate:bridge_];
+ 
+   BrowserWindowInterface* const browser = browser_view_->browser();
++  incognito_ = browser_view_->GetProfile() &&
++               browser_view_->GetProfile()->IsIncognitoProfile();
++  if (incognito_) {
++    [window setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
++    toolbar_controller_.privateBrowsing = YES;
++    tab_bar_.incognito = YES;
++    separate_tab_bar_.incognito = YES;
++  }
++
+   chrome::AddCommandObserver(browser, IDC_BACK, this);
+   chrome::AddCommandObserver(browser, IDC_FORWARD, this);
+   toolbar_controller_.canGoBack = chrome::IsCommandEnabled(browser, IDC_BACK);
+   toolbar_controller_.canGoForward =
+       chrome::IsCommandEnabled(browser, IDC_FORWARD);
+ 
+-  tab_strip_model()->AddObserver(this);
+-  [tab_bar_ performWithoutAnimation:^{
+-    SyncTabs();
+-  }];
+-  UpdateActiveTabState();
++  if (auto* actions_model =
++          ToolbarActionsModel::Get(browser_view_->GetProfile())) {
++    actions_model_observation_.Observe(actions_model);
++  }
++  if (auto* layout_ctrl = GalliumLayoutStateController::From(browser)) {
++    layout_subscription_ = layout_ctrl->RegisterOnStateChanged(
++        base::BindRepeating([](AppKitToolbarMac* self,
++                               GalliumLayoutStateController*) {
++          self->SyncLayoutPreferences();
++        }, base::Unretained(this)));
++  }
++  if (auto* download_ctrl = DownloadToolbarUIController::From(browser)) {
++    download_subscription_ = download_ctrl->RegisterOnStateChanged(
++        base::BindRepeating(&AppKitToolbarMac::SyncDownloads,
++                            weak_ptr_factory_.GetWeakPtr()));
++  }
+ 
++  tab_strip_model()->AddObserver(this);
++  SyncLayoutPreferences();
+   [toolbar_controller_ installInWindow:window];
++  SyncExtensions();
++  SyncDownloads();
++  UpdateActiveTabState();
+ }
+ 
+ AppKitToolbarMac::~AppKitToolbarMac() {
+@@ -259,11 +428,25 @@ AppKitToolbarMac::~AppKitToolbarMac() {
+   chrome::RemoveCommandObserver(browser, IDC_BACK, this);
+   chrome::RemoveCommandObserver(browser, IDC_FORWARD, this);
+   tab_strip_model()->RemoveObserver(this);
++  actions_model_observation_.Reset();
++  action_icon_subscriptions_.clear();
++  thumbnail_subscription_.reset();
++  if (window_ && separate_accessory_) {
++    NSUInteger idx =
++        [window_.titlebarAccessoryViewControllers indexOfObject:separate_accessory_];
++    if (idx != NSNotFound) {
++      [window_ removeTitlebarAccessoryViewControllerAtIndex:idx];
++    }
++  }
+   [menu_controller_ cancel];
++  [extension_menu_controller_ cancel];
+   [page_menu_ close];
++  [downloads_popover_ close];
++  [extensions_popover_ close];
+   [toolbar_controller_ uninstall];
+   [bridge_ detach];
+   tab_bar_.delegate = nil;
++  separate_tab_bar_.delegate = nil;
+   location_bar_.reset();
+ }
+ 
+@@ -282,6 +465,7 @@ tabs::TabInterface* AppKitToolbarMac::Ge
+ void AppKitToolbarMac::SetToolbarColor(SkColor color) {
+   NSColor* const ns_color = skia::SkColorToSRGBNSColor(color);
+   tab_bar_.toolbarColor = ns_color;
++  separate_tab_bar_.toolbarColor = ns_color;
+   field_.toolbarColor = ns_color;
+ }
+ 
+@@ -289,6 +473,50 @@ LocationBar* AppKitToolbarMac::GetLocati
+   return location_bar_.get();
+ }
+ 
++int AppKitToolbarMac::GetExtraToolbarHeight() const {
++  if (!separate_tab_bar_mode_ || !window_) {
++    return 0;
++  }
++  const BOOL attached =
++      [window_.titlebarAccessoryViewControllers containsObject:separate_accessory_];
++  return attached ? static_cast<int>(kSeparateTabBarHeight) : 0;
++}
++
++std::optional<gfx::Rect> AppKitToolbarMac::ScreenRectForView(NSView* view) const {
++  if (!view || !view.window) {
++    return std::nullopt;
++  }
++  const NSRect rect_in_screen =
++      [view.window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
++  return gfx::ScreenRectFromNSRect(rect_in_screen);
++}
++
++std::optional<gfx::Rect> AppKitToolbarMac::GetExtensionAnchorRect(
++    const std::string& action_id) const {
++  NSView* view = [toolbar_controller_
++      viewForExtensionIdentifier:base::SysUTF8ToNSString(action_id)];
++  if (!view) {
++    view = [toolbar_controller_
++        viewForItemIdentifier:kGalliumExtensionsToolbarItemIdentifier];
++  }
++  return ScreenRectForView(view);
++}
++
++std::optional<gfx::Rect> AppKitToolbarMac::GetExtensionsButtonAnchorRect()
++    const {
++  NSView* view = [toolbar_controller_
++      viewForItemIdentifier:kGalliumExtensionsToolbarItemIdentifier];
++  return ScreenRectForView(view);
++}
++
++void AppKitToolbarMac::RunToolbarCustomizationPalette() {
++  [toolbar_controller_ runCustomizationPalette:nil];
++}
++
++void AppKitToolbarMac::SetSidebarOpen(bool open) {
++  toolbar_controller_.sidebarOpen = open;
++}
++
+ void AppKitToolbarMac::ToggleSidebar() {
+   chrome::ExecuteCommand(browser_view_->browser(),
+                          IDC_SHOW_BOOKMARK_SIDE_PANEL);
+@@ -314,6 +542,28 @@ void AppKitToolbarMac::ShowTabOverview()
+   ToggleTabOverview(browser_view_);
+ }
+ 
++NSMenu* AppKitToolbarMac::BuildHistoryMenu(bool backward) {
++  [menu_controller_ cancel];
++  history_menu_model_ = std::make_unique<BackForwardMenuModel>(
++      browser_view_->browser(),
++      backward ? BackForwardMenuModel::ModelType::kBackward
++               : BackForwardMenuModel::ModelType::kForward);
++  history_menu_model_->MenuWillShow();
++  menu_controller_ = [[MenuControllerCocoa alloc]
++      initWithModel:history_menu_model_.get()
++      isContextMenu:NO
++           delegate:nil];
++  return menu_controller_.menu;
++}
++
++NSMenu* AppKitToolbarMac::GetBackMenu() {
++  return BuildHistoryMenu(/*backward=*/true);
++}
++
++NSMenu* AppKitToolbarMac::GetForwardMenu() {
++  return BuildHistoryMenu(/*backward=*/false);
++}
++
+ NSArray* AppKitToolbarMac::GetItemsToShare() {
+   content::WebContents* const contents =
+       tab_strip_model()->GetActiveWebContents();
+@@ -325,6 +575,320 @@ NSArray* AppKitToolbarMac::GetItemsToSha
+   return url ? @[ url ] : @[];
+ }
+ 
++void AppKitToolbarMac::SyncLayoutPreferences() {
++  auto* layout = GalliumLayoutStateController::From(browser_view_->browser());
++  if (!layout) {
++    return;
++  }
++  const BOOL always_titles = layout->ShouldAlwaysShowTabTitles();
++  tab_bar_.alwaysShowTitles = always_titles;
++  separate_tab_bar_.alwaysShowTitles = always_titles;
++
++  const bool want_separate = layout->IsSafariSeparateTabBar();
++  if (want_separate != separate_tab_bar_mode_ || [items_ count] == 0) {
++    const bool mode_changed = (want_separate != separate_tab_bar_mode_);
++    separate_tab_bar_mode_ = want_separate;
++
++    if (mode_changed) {
++      // Remove all existing items from the outgoing tab bar before swapping.
++      [tab_bar_ performWithoutAnimation:^{
++        for (GalliumTabBarItem* item in [items_ allValues]) {
++          [tab_bar_ removeItem:item];
++          [separate_tab_bar_ removeItem:item];
++        }
++      }];
++      [items_ removeAllObjects];
++    }
++
++    if (separate_tab_bar_mode_) {
++      tab_bar_.activeTabContentView = nil;
++      NSView* container = toolbar_controller_.separateFieldContainerView;
++      if (container && field_.superview != container) {
++        [field_ removeFromSuperview];
++        field_.translatesAutoresizingMaskIntoConstraints = YES;
++        field_.frame = container.bounds;
++        field_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++        [container addSubview:field_];
++      }
++      if (window_ &&
++          ![window_.titlebarAccessoryViewControllers
++              containsObject:separate_accessory_]) {
++        [window_ addTitlebarAccessoryViewController:separate_accessory_];
++      }
++      toolbar_controller_.separateTabBarMode = YES;
++      [separate_tab_bar_ performWithoutAnimation:^{
++        SyncTabs();
++      }];
++    } else {
++      if (window_) {
++        NSUInteger idx = [window_.titlebarAccessoryViewControllers
++            indexOfObject:separate_accessory_];
++        if (idx != NSNotFound) {
++          [window_ removeTitlebarAccessoryViewControllerAtIndex:idx];
++        }
++      }
++      [field_ removeFromSuperview];
++      tab_bar_.activeTabContentView = field_;
++      toolbar_controller_.separateTabBarMode = NO;
++      [tab_bar_ performWithoutAnimation:^{
++        SyncTabs();
++      }];
++    }
++    browser_view_->InvalidateLayout();
++  }
++}
++
++void AppKitToolbarMac::SyncExtensions() {
++  ToolbarActionsModel* const model =
++      ToolbarActionsModel::Get(browser_view_->GetProfile());
++  ExtensionsContainer* const container =
++      ExtensionsContainer::From(*browser_view_->browser());
++  if (!model || !container) {
++    return;
++  }
++
++  action_icon_subscriptions_.clear();
++  content::WebContents* const contents =
++      tab_strip_model()->GetActiveWebContents();
++  const ui::ColorProvider* const color_provider =
++      browser_view_->GetColorProvider();
++
++  NSMutableArray<GalliumExtensionEntry*>* all_entries = [NSMutableArray array];
++  std::set<std::string> seen;
++
++  auto append_action = [&](const std::string& action_id) {
++    if (!seen.insert(action_id).second) {
++      return;
++    }
++    ToolbarActionViewModel* const vm = container->GetActionForId(action_id);
++    if (!vm) {
++      return;
++    }
++    action_icon_subscriptions_.push_back(vm->RegisterIconUpdateObserver(
++        base::BindRepeating(&AppKitToolbarMac::SyncExtensions,
++                            weak_ptr_factory_.GetWeakPtr())));
++    GalliumExtensionEntry* entry = [[GalliumExtensionEntry alloc] init];
++    entry.actionId = base::SysUTF8ToNSString(action_id);
++    entry.title = base::SysUTF16ToNSString(vm->GetActionName());
++    entry.tooltip = base::SysUTF16ToNSString(vm->GetTooltip(contents));
++    entry.pinned = model->IsActionPinned(action_id);
++    entry.enabled = vm->IsEnabled(contents);
++
++    const ui::ImageModel icon_model =
++        vm->GetIcon(contents, gfx::Size(20, 20));
++    if (!icon_model.IsEmpty()) {
++      if (icon_model.IsImage()) {
++        entry.icon = icon_model.GetImage().ToNSImage();
++      } else if (color_provider) {
++        entry.icon = gfx::Image(icon_model.Rasterize(color_provider)).ToNSImage();
++      }
++    }
++    [all_entries addObject:entry];
++  };
++
++  // Preserve pinned order first, then any remaining extensions.
++  for (const auto& id : model->pinned_action_ids()) {
++    append_action(id);
++  }
++  for (const auto& id : model->action_ids()) {
++    append_action(id);
++  }
++
++  [toolbar_controller_ setPinnedExtensions:all_entries];
++  [extensions_popover_ updateEntries:all_entries];
++}
++
++void AppKitToolbarMac::ToggleExtensions(NSView* anchor_view) {
++  if (!extensions_popover_) {
++    extensions_popover_ =
++        [[GalliumExtensionsPopover alloc] initWithDelegate:bridge_];
++  }
++  SyncExtensions();
++  if (anchor_view) {
++    [extensions_popover_ showRelativeToView:anchor_view];
++  }
++}
++
++void AppKitToolbarMac::ActivateExtension(const std::string& action_id,
++                                         NSView* anchor_view) {
++  ExtensionsContainer* const container =
++      ExtensionsContainer::From(*browser_view_->browser());
++  ToolbarActionViewModel* const vm =
++      container ? container->GetActionForId(action_id) : nullptr;
++  if (vm) {
++    vm->ExecuteUserAction(
++        ToolbarActionViewModel::InvocationSource::kToolbarButton);
++  }
++}
++
++void AppKitToolbarMac::TogglePinExtension(const std::string& action_id) {
++  if (auto* model = ToolbarActionsModel::Get(browser_view_->GetProfile())) {
++    model->SetActionVisibility(action_id, !model->IsActionPinned(action_id));
++  }
++}
++
++NSMenu* AppKitToolbarMac::GetContextMenuForExtension(
++    const std::string& action_id) {
++  ExtensionsContainer* const container =
++      ExtensionsContainer::From(*browser_view_->browser());
++  ToolbarActionViewModel* const vm =
++      container ? container->GetActionForId(action_id) : nullptr;
++  if (!vm) {
++    return nil;
++  }
++  ui::MenuModel* const model = vm->GetContextMenu(
++      extensions::ExtensionContextMenuModel::ContextMenuSource::kToolbarAction);
++  if (!model) {
++    return nil;
++  }
++  [extension_menu_controller_ cancel];
++  extension_menu_controller_ = [[MenuControllerCocoa alloc]
++      initWithModel:model
++      isContextMenu:YES
++           delegate:nil];
++  return extension_menu_controller_.menu;
++}
++
++void AppKitToolbarMac::ManageExtensions() {
++  chrome::ShowExtensions(browser_view_->browser());
++}
++
++void AppKitToolbarMac::SyncDownloads() {
++  DownloadToolbarUIController* const download_ctrl =
++      DownloadToolbarUIController::From(browser_view_->browser());
++  if (!download_ctrl || !download_ctrl->GetBubbleController()) {
++    return;
++  }
++
++  const DownloadDisplay::ProgressInfo progress =
++      download_ctrl->GetProgressInfo();
++  download_models_ = download_ctrl->GetBubbleController()->GetMainView();
++
++  NSMutableArray<GalliumDownloadEntry*>* entries = [NSMutableArray array];
++  bool has_active = false;
++  for (const auto& model : download_models_) {
++    const std::string id = model->GetContentId().id;
++    const auto state = model->GetState();
++    const bool in_progress =
++        (state == download::DownloadItem::IN_PROGRESS);
++    if (in_progress) {
++      cleared_download_ids_.erase(id);
++      has_active = true;
++    } else if (cleared_download_ids_.contains(id)) {
++      continue;
++    }
++
++    GalliumDownloadEntry* entry = [[GalliumDownloadEntry alloc] init];
++    entry.identifier = base::SysUTF8ToNSString(id);
++    base::FilePath filename = model->GetFileNameToReportUser();
++    entry.filename = base::SysUTF16ToNSString(filename.LossyDisplayName());
++    entry.statusText = base::SysUTF16ToNSString(model->GetStatusText());
++    entry.inProgress = in_progress;
++    entry.completed = (state == download::DownloadItem::COMPLETE);
++    entry.failed = (state == download::DownloadItem::INTERRUPTED ||
++                    state == download::DownloadItem::CANCELLED);
++    entry.canShowInFinder =
++        entry.completed || !model->GetFullPath().empty();
++    const int pct = model->PercentComplete();
++    entry.progress = (in_progress && pct >= 0) ? (pct / 100.0) : -1.0;
++
++    std::string ext = filename.FinalExtension();
++    if (!ext.empty() && ext[0] == '.') {
++      ext = ext.substr(1);
++    }
++    if (!ext.empty()) {
++      UTType* utType = [UTType
++          typeWithFilenameExtension:base::SysUTF8ToNSString(ext)];
++      if (utType) {
++        entry.icon = [[NSWorkspace sharedWorkspace] iconForContentType:utType];
++      }
++    }
++    [entries addObject:entry];
++  }
++
++  const BOOL show_button =
++      download_ctrl->IsDisplayVisible() || has_active || entries.count > 0;
++  toolbar_controller_.downloadsVisible = show_button;
++  if (progress.download_count > 0) {
++    toolbar_controller_.downloadsProgress =
++        progress.progress_certain
++            ? std::clamp(progress.progress_percentage / 100.0, 0.0, 1.0)
++            : 0.05;
++  } else {
++    toolbar_controller_.downloadsProgress = -1.0;
++  }
++
++  [downloads_popover_ updateEntries:entries];
++}
++
++DownloadUIModel* AppKitToolbarMac::FindDownloadModel(
++    const std::string& identifier) const {
++  for (const auto& model : download_models_) {
++    if (model->GetContentId().id == identifier) {
++      return model.get();
++    }
++  }
++  return nullptr;
++}
++
++void AppKitToolbarMac::ToggleDownloads(NSView* anchor_view) {
++  if (!downloads_popover_) {
++    downloads_popover_ =
++        [[GalliumDownloadsPopover alloc] initWithDelegate:bridge_];
++  }
++  SyncDownloads();
++  if (anchor_view) {
++    [downloads_popover_ showRelativeToView:anchor_view];
++  }
++}
++
++void AppKitToolbarMac::OpenDownload(const std::string& identifier) {
++  DownloadToolbarUIController* const download_ctrl =
++      DownloadToolbarUIController::From(browser_view_->browser());
++  DownloadUIModel* const model = FindDownloadModel(identifier);
++  if (download_ctrl && download_ctrl->GetBubbleController() && model) {
++    download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
++        model->GetWeakPtr(), DownloadCommands::PLATFORM_OPEN, true);
++  }
++}
++
++void AppKitToolbarMac::ShowDownloadInFinder(const std::string& identifier) {
++  DownloadToolbarUIController* const download_ctrl =
++      DownloadToolbarUIController::From(browser_view_->browser());
++  DownloadUIModel* const model = FindDownloadModel(identifier);
++  if (download_ctrl && download_ctrl->GetBubbleController() && model) {
++    download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
++        model->GetWeakPtr(), DownloadCommands::SHOW_IN_FOLDER, true);
++  }
++}
++
++void AppKitToolbarMac::CancelOrRetryDownload(const std::string& identifier) {
++  DownloadToolbarUIController* const download_ctrl =
++      DownloadToolbarUIController::From(browser_view_->browser());
++  DownloadUIModel* const model = FindDownloadModel(identifier);
++  if (!download_ctrl || !download_ctrl->GetBubbleController() || !model) {
++    return;
++  }
++  const auto cmd = (model->GetState() == download::DownloadItem::IN_PROGRESS)
++                       ? DownloadCommands::CANCEL
++                       : DownloadCommands::RETRY;
++  download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
++      model->GetWeakPtr(), cmd, true);
++}
++
++void AppKitToolbarMac::ClearDownloads() {
++  for (const auto& model : download_models_) {
++    if (model->GetState() != download::DownloadItem::IN_PROGRESS) {
++      cleared_download_ids_.insert(model->GetContentId().id);
++    }
++  }
++  SyncDownloads();
++}
++
++void AppKitToolbarMac::ShowAllDownloads() {
++  chrome::ShowDownloads(browser_view_->browser());
++}
++
+ void AppKitToolbarMac::SelectTab(int64_t identifier) {
+   tabs::TabInterface* const tab = GetTab(identifier);
+   if (!tab) {
+@@ -352,10 +916,30 @@ void AppKitToolbarMac::MoveTab(int64_t i
+   }
+   tab_strip_model()->MoveWebContentsAt(tab_strip_model()->GetIndexOfTab(tab),
+                                        index, /*select_after_move=*/false);
+-  // The model may keep the tab elsewhere, like with the pinned tabs.
+   SyncTabs();
+ }
+ 
++void AppKitToolbarMac::DetachTab(int64_t identifier, NSPoint screen_point) {
++  tabs::TabInterface* const tab = GetTab(identifier);
++  if (!tab || tab_strip_model()->count() <= 1) {
++    return;
++  }
++  const int index = tab_strip_model()->GetIndexOfTab(tab);
++  NSSet<NSNumber*>* existing_windows = [NSMutableSet set];
++  NSMutableSet<NSNumber*>* before = static_cast<NSMutableSet<NSNumber*>*>(existing_windows);
++  for (NSWindow* w in [NSApp windows]) {
++    [before addObject:@(w.windowNumber)];
++  }
++  chrome::MoveTabsToNewWindow(browser_view_->browser(), {index});
++  for (NSWindow* w in [NSApp windows]) {
++    if (![before containsObject:@(w.windowNumber)] && w.isVisible) {
++      [w setFrameOrigin:NSMakePoint(screen_point.x - 160.0,
++                                    screen_point.y - NSHeight(w.frame) + 28.0)];
++      break;
++    }
++  }
++}
++
+ void AppKitToolbarMac::ToggleMute(int64_t identifier) {
+   tabs::TabInterface* const tab = GetTab(identifier);
+   if (!tab) {
+@@ -387,13 +971,52 @@ NSMenu* AppKitToolbarMac::GetMenuForTab(
+   return menu_controller_.menu;
+ }
+ 
++void AppKitToolbarMac::WillShowTabPreview(int64_t identifier) {
++  tabs::TabInterface* const tab = GetTab(identifier);
++  if (!tab) {
++    return;
++  }
++  preview_identifier_ = identifier;
++  thumbnail_subscription_.reset();
++  if (auto* helper = ThumbnailTabHelper::From(tab)) {
++    if (auto thumbnail = helper->thumbnail()) {
++      thumbnail_subscription_ = thumbnail->Subscribe();
++      thumbnail_subscription_->SetSizeHint(gfx::Size(480, 300));
++      thumbnail_subscription_->SetUncompressedImageCallback(
++          base::BindRepeating(&AppKitToolbarMac::OnThumbnailImageAvailable,
++                              weak_ptr_factory_.GetWeakPtr(), identifier));
++      thumbnail->RequestThumbnailImage();
++    }
++  }
++}
++
++void AppKitToolbarMac::DidHideTabPreview() {
++  preview_identifier_ = 0;
++  thumbnail_subscription_.reset();
++}
++
++void AppKitToolbarMac::OnThumbnailImageAvailable(int64_t identifier,
++                                                 gfx::ImageSkia image) {
++  if (preview_identifier_ != identifier || image.isNull()) {
++    return;
++  }
++  GalliumTabBarItem* const item = items_[@(identifier)];
++  if (!item) {
++    return;
++  }
++  NSImage* const ns_image = gfx::Image(image).ToNSImage();
++  if (separate_tab_bar_mode_) {
++    [separate_tab_bar_ updatePreviewThumbnail:ns_image forItem:item];
++  } else {
++    [tab_bar_ updatePreviewThumbnail:ns_image forItem:item];
++  }
++}
++
+ void AppKitToolbarMac::ShowPageMenu(NSButton* button) {
+   [menu_controller_ cancel];
+   base::WeakPtr<AppKitToolbarMac> weak_this = weak_ptr_factory_.GetWeakPtr();
+   BrowserWindowInterface* const browser = browser_view_->browser();
+ 
+-  // Like Safari's page menu: the page zoom, then finding on the page and the
+-  // website's settings.
+   NSMutableArray<GalliumPageMenuItem*>* const items = [NSMutableArray array];
+   content::WebContents* const contents =
+       tab_strip_model()->GetActiveWebContents();
+@@ -468,7 +1091,6 @@ void AppKitToolbarMac::ShowSiteInformati
+   if (!entry || entry->IsInitialEntry() || !field_.window) {
+     return;
+   }
+-  // The website's settings open below the address field.
+   const NSRect field_in_screen = [field_.window
+       convertRectToScreen:[field_ convertRect:field_.bounds toView:nil]];
+   std::unique_ptr<PageInfoBubbleSpecification> specification =
+@@ -498,6 +1120,7 @@ void AppKitToolbarMac::OnTabStripModelCh
+     const TabStripSelectionChange& selection) {
+   SyncTabs();
+   UpdateActiveTabState();
++  SyncExtensions();
+ }
+ 
+ void AppKitToolbarMac::OnTabChangedAt(tabs::TabInterface* tab,
+@@ -506,10 +1129,15 @@ void AppKitToolbarMac::OnTabChangedAt(ta
+       items_[@(tab->GetHandle().raw_value())];
+   if (item) {
+     UpdateItem(item, tab);
+-    [tab_bar_ updateItem:item];
++    if (separate_tab_bar_mode_) {
++      [separate_tab_bar_ updateItem:item];
++    } else {
++      [tab_bar_ updateItem:item];
++    }
+   }
+   if (tab == tab_strip_model()->GetActiveTab()) {
+     UpdateActiveTabState();
++    SyncExtensions();
+   }
+ }
+ 
+@@ -559,6 +1187,29 @@ bool AppKitToolbarMac::GetContextMenuAcc
+   return browser_view_->GetAccelerator(command_id, accelerator);
+ }
+ 
++void AppKitToolbarMac::OnToolbarActionAdded(
++    const ToolbarActionsModel::ActionId& id) {
++  SyncExtensions();
++}
++
++void AppKitToolbarMac::OnToolbarActionRemoved(
++    const ToolbarActionsModel::ActionId& id) {
++  SyncExtensions();
++}
++
++void AppKitToolbarMac::OnToolbarActionUpdated(
++    const ToolbarActionsModel::ActionId& id) {
++  SyncExtensions();
++}
++
++void AppKitToolbarMac::OnToolbarModelInitialized() {
++  SyncExtensions();
++}
++
++void AppKitToolbarMac::OnToolbarPinnedActionsChanged() {
++  SyncExtensions();
++}
++
+ void AppKitToolbarMac::SyncTabs() {
+   TabStripModel* const model = tab_strip_model();
+   NSMutableSet<NSNumber*>* const live = [NSMutableSet set];
+@@ -566,15 +1217,18 @@ void AppKitToolbarMac::SyncTabs() {
+     [live addObject:@(model->GetTabAtIndex(i)->GetHandle().raw_value())];
+   }
+ 
+-  // Tabs that are gone close.
+   for (NSNumber* identifier in [items_ allKeys]) {
+     if (![live containsObject:identifier]) {
+-      [tab_bar_ removeItem:items_[identifier]];
++      GalliumTabBarItem* item = items_[identifier];
++      if (separate_tab_bar_mode_) {
++        [separate_tab_bar_ removeItem:item];
++      } else {
++        [tab_bar_ removeItem:item];
++      }
+       [items_ removeObjectForKey:identifier];
+     }
+   }
+ 
+-  // New tabs open where they are, and tabs that moved follow.
+   for (int i = 0; i < model->count(); ++i) {
+     tabs::TabInterface* const tab = model->GetTabAtIndex(i);
+     NSNumber* const identifier = @(tab->GetHandle().raw_value());
+@@ -584,30 +1238,53 @@ void AppKitToolbarMac::SyncTabs() {
+           initWithIdentifier:tab->GetHandle().raw_value()];
+       UpdateItem(item, tab);
+       items_[identifier] = item;
+-      [tab_bar_ insertItem:item atIndex:i];
++      if (separate_tab_bar_mode_) {
++        [separate_tab_bar_ insertItem:item atIndex:i];
++      } else {
++        [tab_bar_ insertItem:item atIndex:i];
++      }
+       continue;
+     }
+     const BOOL was_pinned = item.pinned;
+     UpdateItem(item, tab);
+-    if ([tab_bar_.items indexOfObject:item] != static_cast<NSUInteger>(i)) {
+-      [tab_bar_ moveItem:item toIndex:i];
++    NSArray<GalliumTabBarItem*>* current_items =
++        separate_tab_bar_mode_ ? separate_tab_bar_.items : tab_bar_.items;
++    if ([current_items indexOfObject:item] != static_cast<NSUInteger>(i)) {
++      if (separate_tab_bar_mode_) {
++        [separate_tab_bar_ moveItem:item toIndex:i];
++      } else {
++        [tab_bar_ moveItem:item toIndex:i];
++      }
+     }
+     if (was_pinned != item.pinned) {
+-      [tab_bar_ updateItem:item];
++      if (separate_tab_bar_mode_) {
++        [separate_tab_bar_ updateItem:item];
++      } else {
++        [tab_bar_ updateItem:item];
++      }
+     }
+   }
+ 
+   tabs::TabInterface* const active = model->GetActiveTab();
+-  [tab_bar_ setActiveItem:active ? items_[@(active->GetHandle().raw_value())]
+-                                 : nil];
++  GalliumTabBarItem* active_item =
++      active ? items_[@(active->GetHandle().raw_value())] : nil;
++  if (separate_tab_bar_mode_) {
++    [separate_tab_bar_ setActiveItem:active_item];
++  } else {
++    [tab_bar_ setActiveItem:active_item];
++  }
+ }
+ 
+ void AppKitToolbarMac::UpdateItem(GalliumTabBarItem* item,
+                                   tabs::TabInterface* tab) {
+   const tabs::TabData data = tabs::TabData::FromTabInterface(tab);
++  content::WebContents* const contents = tab->GetContents();
+   item.title = base::SysUTF16ToNSString(data.title);
++  item.hostString =
++      contents ? base::SysUTF8ToNSString(contents->GetVisibleURL().host()) : @"";
+   item.favicon = data.should_display_favicon ? GetFavicon(tab) : nil;
+   item.pinned = data.pinned;
++  item.loading = contents && contents->IsLoading();
+   item.audible = data.alert_state.has_value() &&
+                  (*data.alert_state == tabs::TabAlert::kAudioPlaying);
+   item.muted = data.alert_state.has_value() &&
+@@ -638,8 +1315,6 @@ void AppKitToolbarMac::UpdateActiveTabSt
+   field_.loading = contents && contents->IsLoading();
+   field_.loadProgress =
+       contents && contents->IsLoading() ? contents->GetLoadProgress() : -1;
+-  // The address field shows the tab's close button while the window has more
+-  // than one tab.
+   field_.showsCloseButton = tab_strip_model()->count() > 1;
+   location_bar_->UpdateFieldDisplay();
+ }
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2448,6 +2448,7 @@ void ToolbarView::UpdateToolbarLayout()
+   UpdateDynamicNewTabButton();
+   UpdateLocationBarForSafariLayout();
+   UpdateBackForwardVisibility();
++  UpdateSafariPageColor();
+ 
+   if (vertical_tabs_collapse_button_) {
+     const size_t target_index =
+@@ -2825,7 +2826,8 @@ void ToolbarView::UpdateSafariPageColor(
+   std::optional<SkColor> page_color;
+   content::WebContents* const web_contents =
+       safari_page_color_observer_->web_contents();
+-  if (web_contents && !web_contents->GetWebUI()) {
++  if (layout_controller->ShouldShowColorInTabBar() && web_contents &&
++      !web_contents->GetWebUI()) {
+     page_color = web_contents->GetThemeColor();
+     if (!can_use_color(page_color)) {
+       page_color = web_contents->GetBackgroundColor();
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -634,6 +634,20 @@ inline constexpr char kGalliumLayout[] =
+ inline constexpr char kGalliumVerticalRightAligned[] =
+     "gallium.browser.vertical_right_aligned";
+ 
++// A boolean pref set to true if the Safari layout puts tabs in a separate bar
++// below the toolbar instead of sharing the toolbar row.
++inline constexpr char kGalliumSafariSeparateTabBar[] =
++    "gallium.browser.safari_separate_tab_bar";
++
++// A boolean pref set to true if the Safari layout tints the toolbar with the
++// active page's color.
++inline constexpr char kGalliumSafariColorInTabBar[] =
++    "gallium.browser.safari_color_in_tab_bar";
++
++// A boolean pref set to true if Safari tabs always keep their titles visible.
++inline constexpr char kGalliumSafariAlwaysShowTitles[] =
++    "gallium.browser.safari_always_show_titles";
++
+ // A boolean pref set to true if zen mode is enabled.
+ inline constexpr char kGalliumZenMode[] = "gallium.browser.zen_mode";
+ 
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1963,6 +1963,7 @@ if (is_mac) {
+       "//chrome/browser/picture_in_picture",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/themes",
++      "//chrome/browser/ui/views/gallium:appkit_toolbar_host",
+       "//chrome/browser/ui/views/gallium:fullscreen_window_controls_mac",
+       "//chrome/browser/ui/views/gallium:native_frame_materials",
+       "//chrome/browser/ui/views/gallium:safari_tab_bar",
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+@@ -74,6 +74,8 @@ class BrowserNativeWidgetMac : public vi
+   void SetToolbarGlassPlatters(
+       std::optional<std::vector<gfx::RectF>> platters) override;
+ 
++  void UpdateAppKitToolbar();
++
+  protected:
+   ~BrowserNativeWidgetMac() override;
+ 
+@@ -105,7 +107,6 @@ class BrowserNativeWidgetMac : public vi
+  private:
+   std::unique_ptr<AppKitToolbarMac> appkit_toolbar_;
+   base::CallbackListSubscription layout_subscription_;
+-  void UpdateAppKitToolbar();
+   void UpdateBackground();
+   void UpdateGlassEligibility(bool is_glass_eligible);
+   void UpdateBackgroundColor();

@@ -1,0 +1,2059 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -362,8 +362,23 @@
+     <message name="IDS_SETTINGS_BROWSER_LAYOUT_DYNAMIC" desc="Dynamic option in the browser layout picker.">
+       Dynamic
+     </message>
+-    <message name="IDS_SETTINGS_BROWSER_LAYOUT_SAFARI" desc="Option in the browser layout picker for the unified toolbar layout, where the active tab doubles as the address bar.">
+-      Unified
++    <message name="IDS_SETTINGS_BROWSER_LAYOUT_SAFARI" desc="Option in the browser layout picker for the Safari layout.">
++      Safari
++    </message>
++    <message name="IDS_SETTINGS_SAFARI_SEPARATE_TAB_BAR" desc="Label for putting Safari tabs in a separate bar below the address bar.">
++      Separate tab bar
++    </message>
++    <message name="IDS_SETTINGS_SAFARI_SEPARATE_TAB_BAR_DESCRIPTION" desc="Description for Separate tab bar in Safari layout.">
++      Place the tab bar below the toolbar instead of inline with the address bar.
++    </message>
++    <message name="IDS_SETTINGS_SAFARI_COLOR_IN_TAB_BAR" desc="Label for tinting the Safari toolbar with website color.">
++      Show color in compact tab bar
++    </message>
++    <message name="IDS_SETTINGS_SAFARI_COLOR_IN_TAB_BAR_DESCRIPTION" desc="Description for Show color in compact tab bar in Safari layout.">
++      Allow websites to tint the toolbar and tab bar background.
++    </message>
++    <message name="IDS_SETTINGS_SAFARI_ALWAYS_SHOW_TITLES" desc="Label for always showing website titles in Safari tabs.">
++      Always show website titles in tabs
+     </message>
+     <message name="IDS_SETTINGS_BROWSER_LAYOUT_COMPACT" desc="Compact option in the browser layout picker.">
+       Compact
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -239,6 +239,12 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kGalliumNativeFrameMaterials] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kGalliumSafariSeparateTabBar] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kGalliumSafariColorInTabBar] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kGalliumSafariAlwaysShowTitles] =
++      settings_api::PrefType::kBoolean;
+ 
+   // Miscellaneous
+   (*s_allowlist)[::embedder_support::kAlternateErrorPagesEnabled] =
+--- a/chrome/browser/resources/bookmarks/app.css
++++ b/chrome/browser/resources/bookmarks/app.css
+@@ -101,3 +101,17 @@ bookmarks-list {
+     background-color: var(--browser-panel-fill);
+   }
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: var(--browser-window-fill);
++  font-family: var(--cr-default-font-family);
++}
++
++:host-context(html[mac-settings]) #sidebar {
++  background-color: var(--mac-sidebar);
++  border-inline-end: 1px solid var(--browser-hairline);
++}
++
++:host-context(html[mac-settings]) bookmarks-folder-node {
++  padding: 8px;
++}
+--- a/chrome/browser/resources/bookmarks/app.ts
++++ b/chrome/browser/resources/bookmarks/app.ts
+@@ -96,6 +96,40 @@ export class BookmarksAppElement extends
+   override connectedCallback() {
+     super.connectedCallback();
+ 
++    // <if expr="is_macosx">
++    const macStyle = document.documentElement.style;
++    const macVars: Array<[string, string]> = [
++      ['--mac-accent-light', 'macAccentLight'],
++      ['--mac-accent-dark', 'macAccentDark'],
++      ['--mac-selection-light', 'macSelectionLight'],
++      ['--mac-selection-dark', 'macSelectionDark'],
++      ['--mac-focus-light', 'macFocusLight'],
++      ['--mac-focus-dark', 'macFocusDark'],
++      ['--mac-pop-up-chevron-light', 'macPopUpChevronLight'],
++      ['--mac-pop-up-chevron-dark', 'macPopUpChevronDark'],
++      ['--mac-switch-on-light', 'macSwitchOnLight'],
++      ['--mac-switch-off-light', 'macSwitchOffLight'],
++      ['--mac-switch-disabled-on-light', 'macSwitchDisabledOnLight'],
++      ['--mac-switch-disabled-off-light', 'macSwitchDisabledOffLight'],
++      ['--mac-switch-on-dark', 'macSwitchOnDark'],
++      ['--mac-switch-off-dark', 'macSwitchOffDark'],
++      ['--mac-switch-disabled-on-dark', 'macSwitchDisabledOnDark'],
++      ['--mac-switch-disabled-off-dark', 'macSwitchDisabledOffDark'],
++    ];
++    for (const [cssVar, key] of macVars) {
++      if (loadTimeData.valueExists(key)) {
++        macStyle.setProperty(cssVar, loadTimeData.getString(key));
++      }
++    }
++    if (loadTimeData.valueExists('macAccentLight')) {
++      document.documentElement.setAttribute('mac-settings', '');
++    }
++    if (loadTimeData.valueExists('macSwitchOnLight') &&
++        !!loadTimeData.getString('macSwitchOnLight')) {
++      document.documentElement.setAttribute('mac-switch-art', '');
++    }
++    // </if>
++
+     const enableWebuiRefresh2026 =
+         loadTimeData.getString('webuiRefresh2026') !== '';
+     if (enableWebuiRefresh2026) {
+--- a/chrome/browser/resources/bookmarks/folder_node.css
++++ b/chrome/browser/resources/bookmarks/folder_node.css
+@@ -132,3 +132,37 @@
+     outline: var(--cr-focus-outline-hcm) !important;
+   }
+ }
++
++:host-context(html[mac-settings]) .cr-nav-menu-item {
++  --cr-nav-menu-item-color: var(--cr-primary-text-color);
++  --cr-nav-menu-item-icon-color: var(--cr-secondary-text-color);
++  --cr-nav-menu-item-background-color-hover: light-dark(rgba(0, 0, 0, .05), rgba(255, 255, 255, .07));
++  --cr-nav-menu-item-background-color-selected: var(--mac-selection);
++  --cr-nav-menu-item-color-selected: #fff;
++  --cr-nav-menu-item-icon-color-selected: #fff;
++  border-radius: 7px;
++  color: var(--cr-primary-text-color);
++  font-size: 13px;
++  font-weight: 500;
++  height: 28px;
++  margin-inline: 0;
++  min-height: 28px;
++  padding-inline-end: 8px;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item:hover:not([selected]) {
++  background-color: light-dark(rgba(0, 0, 0, .05), rgba(255, 255, 255, .07));
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item[selected] {
++  background: var(--mac-selection);
++  color: #fff;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item[selected] .folder-icon {
++  background-color: #fff;
++}
++
++:host-context(html[mac-settings]) cr-ripple {
++  display: none;
++}
+--- a/chrome/browser/resources/bookmarks/item.css
++++ b/chrome/browser/resources/bookmarks/item.css
+@@ -205,3 +205,28 @@ cr-icon-button {
+     }
+   }
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: var(--browser-window-fill);
++  border-block-end: 1px solid var(--browser-hairline);
++  height: 36px;
++  padding-inline: 18px 12px;
++}
++
++:host-context(html[mac-settings]):hover:not([is-selected-item_]) {
++  background-color: light-dark(rgba(0, 0, 0, .03), rgba(255, 255, 255, .04));
++}
++
++:host-context(html[mac-settings]):host([is-selected-item_]) {
++  background-color: var(--browser-selection);
++}
++
++:host-context(html[mac-settings]) #website-title {
++  font-size: 13px;
++  font-weight: 400;
++}
++
++:host-context(html[mac-settings]) #website-url {
++  color: var(--cr-secondary-text-color);
++  font-size: 12px;
++}
+--- a/chrome/browser/resources/bookmarks/list.css
++++ b/chrome/browser/resources/bookmarks/list.css
+@@ -50,3 +50,17 @@
+ [role='row']:focus-within {
+   z-index: 1;
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: var(--browser-window-fill);
++  padding: 0;
++}
++
++:host-context(html[mac-settings]) #list {
++  background-color: var(--browser-window-fill);
++  border: none;
++  border-radius: 0;
++  box-shadow: none;
++  max-width: none;
++  padding: 0;
++}
+--- a/chrome/browser/resources/bookmarks/shared_style_lit.css
++++ b/chrome/browser/resources/bookmarks/shared_style_lit.css
+@@ -79,3 +79,15 @@ hr {
+   margin: 2px;
+   width: 16px;
+ }
++
++:host-context(html[mac-settings]) .website-icon {
++  background-color: #fff;
++  background-position: center;
++  background-size: 16px 16px;
++  border: 1px solid light-dark(rgba(0, 0, 0, .06), rgba(255, 255, 255, .14));
++  border-radius: 5px;
++  box-sizing: border-box;
++  height: 22px;
++  margin: 0;
++  width: 22px;
++}
+--- a/chrome/browser/resources/bookmarks/shared_vars.css
++++ b/chrome/browser/resources/bookmarks/shared_vars.css
+@@ -28,3 +28,20 @@ html {
+     --interactive-color: var(--google-blue-300);
+   }
+ }
++
++html[mac-settings] {
++  --cr-default-font-family:
++      'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++  --card-max-width: 1120px;
++  --card-padding-side: 24px;
++  --cr-card-background-color: var(--browser-window-fill, light-dark(#fff, #1e1e1e));
++  --cr-card-border-radius: 0;
++  --cr-card-shadow: none;
++  --folder-icon-color: var(--cr-secondary-text-color);
++  --folder-inactive-color: var(--cr-secondary-text-color);
++  --highlight-color: var(--browser-selection);
++  --interactive-color: var(--mac-accent);
++  --min-sidebar-width: 220px;
++  font-family: var(--cr-default-font-family);
++  font-size: 13px;
++}
+--- a/chrome/browser/resources/bookmarks/toolbar.css
++++ b/chrome/browser/resources/bookmarks/toolbar.css
+@@ -35,3 +35,8 @@ cr-icon-button {
+   --cr-toolbar-field-margin: var(--sidebar-width);
+   --cr-toolbar-selection-overlay-max-width: var(--card-max-width);
+ }
++
++:host-context(html[mac-settings]) cr-toolbar,
++:host-context(html[mac-settings]) cr-toolbar-selection-overlay {
++  --cr-toolbar-height: 52px;
++}
+--- a/chrome/browser/resources/downloads/item.css
++++ b/chrome/browser/resources/downloads/item.css
+@@ -383,3 +383,27 @@ cr-button {
+     padding-block: 10px;
+   }
+ }
++
++:host-context(html[mac-settings]) #content,
++:host-context(html[mac-settings]) #content.is-active,
++:host-context(html[mac-settings]) #content:not(.is-active) {
++  background-color: light-dark(#fff, #28282a);
++  border: 1px solid var(--browser-hairline);
++  border-radius: 10px;
++  box-shadow: none;
++}
++
++:host-context(html[mac-settings]) #progress {
++  --cr-progress-active-color: var(--mac-accent);
++  --cr-progress-container-color: light-dark(rgba(0, 0, 0, .08), rgba(255, 255, 255, .12));
++}
++
++:host-context(html[mac-settings]) #title-area {
++  font-weight: 600;
++}
++
++:host-context(html[mac-settings]) #url,
++:host-context(html[mac-settings]) #description {
++  color: var(--cr-secondary-text-color);
++  font-size: 12px;
++}
+--- a/chrome/browser/resources/downloads/manager.css
++++ b/chrome/browser/resources/downloads/manager.css
+@@ -131,3 +131,15 @@ managed-footnote {
+     display: none;
+   }
+ }
++
++:host-context(html[mac-settings]) {
++  --cr-default-font-family:
++      'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++  background-color: var(--browser-window-fill);
++  font-family: var(--cr-default-font-family);
++  font-size: 13px;
++}
++
++:host-context(html[mac-settings]) #downloadsList {
++  padding-block: 12px 24px;
++}
+--- a/chrome/browser/resources/downloads/manager.ts
++++ b/chrome/browser/resources/downloads/manager.ts
+@@ -126,6 +126,40 @@ export class DownloadsManagerElement ext
+   override connectedCallback() {
+     super.connectedCallback();
+ 
++    // <if expr="is_macosx">
++    const macStyle = document.documentElement.style;
++    const macVars: Array<[string, string]> = [
++      ['--mac-accent-light', 'macAccentLight'],
++      ['--mac-accent-dark', 'macAccentDark'],
++      ['--mac-selection-light', 'macSelectionLight'],
++      ['--mac-selection-dark', 'macSelectionDark'],
++      ['--mac-focus-light', 'macFocusLight'],
++      ['--mac-focus-dark', 'macFocusDark'],
++      ['--mac-pop-up-chevron-light', 'macPopUpChevronLight'],
++      ['--mac-pop-up-chevron-dark', 'macPopUpChevronDark'],
++      ['--mac-switch-on-light', 'macSwitchOnLight'],
++      ['--mac-switch-off-light', 'macSwitchOffLight'],
++      ['--mac-switch-disabled-on-light', 'macSwitchDisabledOnLight'],
++      ['--mac-switch-disabled-off-light', 'macSwitchDisabledOffLight'],
++      ['--mac-switch-on-dark', 'macSwitchOnDark'],
++      ['--mac-switch-off-dark', 'macSwitchOffDark'],
++      ['--mac-switch-disabled-on-dark', 'macSwitchDisabledOnDark'],
++      ['--mac-switch-disabled-off-dark', 'macSwitchDisabledOffDark'],
++    ];
++    for (const [cssVar, key] of macVars) {
++      if (loadTimeData.valueExists(key)) {
++        macStyle.setProperty(cssVar, loadTimeData.getString(key));
++      }
++    }
++    if (loadTimeData.valueExists('macAccentLight')) {
++      document.documentElement.setAttribute('mac-settings', '');
++    }
++    if (loadTimeData.valueExists('macSwitchOnLight') &&
++        !!loadTimeData.getString('macSwitchOnLight')) {
++      document.documentElement.setAttribute('mac-switch-art', '');
++    }
++    // </if>
++
+     // TODO(dbeam): this should use a class instead.
+     this.toggleAttribute('loading', true);
+     document.documentElement.classList.remove('loading');
+--- a/chrome/browser/resources/downloads/toolbar.css
++++ b/chrome/browser/resources/downloads/toolbar.css
+@@ -23,3 +23,11 @@
+ #clearAll {
+   white-space: nowrap;
+ }
++
++:host-context(html[mac-settings]) {
++  min-height: 52px;
++}
++
++:host-context(html[mac-settings]) cr-toolbar {
++  --cr-toolbar-height: 52px;
++}
+--- a/chrome/browser/resources/extensions/detail_view.css
++++ b/chrome/browser/resources/extensions/detail_view.css
+@@ -222,3 +222,11 @@ extensions-toggle-row {
+   display: flex;
+   flex-direction: row;
+ }
++
++:host-context(html[mac-settings]) #enable-section .enabled-text {
++  color: var(--mac-accent);
++}
++
++:host-context(html[mac-settings]) .section {
++  border-top: 1px solid var(--browser-hairline);
++}
+--- a/chrome/browser/resources/extensions/item.css
++++ b/chrome/browser/resources/extensions/item.css
+@@ -221,7 +221,7 @@ cr-tooltip-icon {
+   width: 22px;
+ 
+   &.gallium-component {
+-    background: #3450D1;
++    background: var(--mac-accent, #007aff);
+     border-radius: 6px;
+     width: 20px;
+     height: 20px;
+@@ -291,3 +291,22 @@ cr-tooltip {
+     font-weight: 650;
+   }
+ }
++
++:host-context(html[mac-settings]) #card {
++  background-color: var(--cr-card-background-color);
++  border: 1px solid var(--browser-hairline);
++  border-radius: 10px;
++  box-shadow: none;
++}
++
++:host-context(html[mac-settings]) #name {
++  font-size: 13px;
++  font-weight: 600;
++}
++
++:host-context(html[mac-settings]) #description,
++:host-context(html[mac-settings]) #version,
++:host-context(html[mac-settings]) #extension-id {
++  color: var(--cr-secondary-text-color);
++  font-size: 12px;
++}
+--- a/chrome/browser/resources/extensions/item_list.css
++++ b/chrome/browser/resources/extensions/item_list.css
+@@ -137,3 +137,19 @@ managed-footnote {
+     letter-spacing: normal;
+   }
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: light-dark(#ececec, #1e1e1e);
++}
++
++:host-context(html[mac-settings]) .items-container {
++  gap: 10px;
++  max-width: 760px;
++}
++
++:host-context(html[mac-settings]) .section-header {
++  color: var(--cr-primary-text-color);
++  font-size: 13px;
++  font-weight: 600;
++  margin-block: 16px 8px;
++}
+--- a/chrome/browser/resources/extensions/manager.css
++++ b/chrome/browser/resources/extensions/manager.css
+@@ -87,3 +87,8 @@ picture[slot='header-icon'] img {
+   width: 100%;
+ }
+ 
++:host-context(html[mac-settings]) {
++  background-color: light-dark(#ececec, #1e1e1e);
++  font-family: var(--cr-default-font-family);
++}
++
+--- a/chrome/browser/resources/extensions/manager.ts
++++ b/chrome/browser/resources/extensions/manager.ts
+@@ -214,6 +214,40 @@ export class ExtensionsManagerElement ex
+   override connectedCallback() {
+     super.connectedCallback();
+ 
++    // <if expr="is_macosx">
++    const macStyle = document.documentElement.style;
++    const macVars: Array<[string, string]> = [
++      ['--mac-accent-light', 'macAccentLight'],
++      ['--mac-accent-dark', 'macAccentDark'],
++      ['--mac-selection-light', 'macSelectionLight'],
++      ['--mac-selection-dark', 'macSelectionDark'],
++      ['--mac-focus-light', 'macFocusLight'],
++      ['--mac-focus-dark', 'macFocusDark'],
++      ['--mac-pop-up-chevron-light', 'macPopUpChevronLight'],
++      ['--mac-pop-up-chevron-dark', 'macPopUpChevronDark'],
++      ['--mac-switch-on-light', 'macSwitchOnLight'],
++      ['--mac-switch-off-light', 'macSwitchOffLight'],
++      ['--mac-switch-disabled-on-light', 'macSwitchDisabledOnLight'],
++      ['--mac-switch-disabled-off-light', 'macSwitchDisabledOffLight'],
++      ['--mac-switch-on-dark', 'macSwitchOnDark'],
++      ['--mac-switch-off-dark', 'macSwitchOffDark'],
++      ['--mac-switch-disabled-on-dark', 'macSwitchDisabledOnDark'],
++      ['--mac-switch-disabled-off-dark', 'macSwitchDisabledOffDark'],
++    ];
++    for (const [cssVar, key] of macVars) {
++      if (loadTimeData.valueExists(key)) {
++        macStyle.setProperty(cssVar, loadTimeData.getString(key));
++      }
++    }
++    if (loadTimeData.valueExists('macAccentLight')) {
++      document.documentElement.setAttribute('mac-settings', '');
++    }
++    if (loadTimeData.valueExists('macSwitchOnLight') &&
++        !!loadTimeData.getString('macSwitchOnLight')) {
++      document.documentElement.setAttribute('mac-switch-art', '');
++    }
++    // </if>
++
+     const enableWebuiRefresh2026 =
+         loadTimeData.getString('webuiRefresh2026') !== '';
+     if (enableWebuiRefresh2026) {
+--- a/chrome/browser/resources/extensions/shared_style.css
++++ b/chrome/browser/resources/extensions/shared_style.css
+@@ -173,3 +173,16 @@ a[href] {
+     padding-inline-start: 0;
+   }
+ }
++
++:host-context(html[mac-settings]) .page-content,
++:host-context(html[mac-settings]) .section {
++  background-color: var(--cr-card-background-color);
++  border: 1px solid var(--browser-hairline);
++  border-radius: 10px;
++  box-shadow: none;
++}
++
++:host-context(html[mac-settings]) .page-header {
++  font-size: 15px;
++  font-weight: 600;
++}
+--- a/chrome/browser/resources/extensions/shared_vars.css
++++ b/chrome/browser/resources/extensions/shared_vars.css
+@@ -30,3 +30,16 @@ html {
+     --warning-color: var(--google-yellow-300);
+   }
+ }
++
++html[mac-settings] {
++  --cr-default-font-family:
++      'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++  --cr-card-background-color: light-dark(#fff, #28282a);
++  --cr-card-border-radius: 10px;
++  --cr-card-shadow: none;
++  --panel-icon-color: var(--cr-secondary-text-color);
++  --error-color: light-dark(#ff3b30, #ff453a);
++  --warning-color: light-dark(#ff9500, #ff9f0a);
++  font-family: var(--cr-default-font-family);
++  font-size: 13px;
++}
+--- a/chrome/browser/resources/extensions/toolbar.css
++++ b/chrome/browser/resources/extensions/toolbar.css
+@@ -97,3 +97,16 @@ picture[slot='product-logo'] img {
+   width: 100%;
+ }
+ 
++:host-context(html[mac-settings]) cr-toolbar {
++  --cr-toolbar-height: 52px;
++}
++
++:host-context(html[mac-settings]) #devDrawer {
++  background-color: light-dark(#f6f6f6, #252527);
++  border-bottom: 1px solid var(--browser-hairline);
++}
++
++:host-context(html[mac-settings]) .more-actions {
++  color: var(--cr-primary-text-color);
++}
++
+--- a/chrome/browser/resources/history/app.css
++++ b/chrome/browser/resources/history/app.css
+@@ -126,3 +126,12 @@ cr-history-embeddings-filter-chips ~ #ta
+ cr-history-embeddings {
+   margin-block-end: var(--card-padding-between);
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: var(--browser-window-fill);
++  font-family: var(--cr-default-font-family);
++}
++
++:host-context(html[mac-settings]) #content {
++  background-color: var(--browser-window-fill);
++}
+--- a/chrome/browser/resources/history/app.ts
++++ b/chrome/browser/resources/history/app.ts
+@@ -286,6 +286,40 @@ export class HistoryAppElement extends H
+   override connectedCallback() {
+     super.connectedCallback();
+ 
++    // <if expr="is_macosx">
++    const macStyle = document.documentElement.style;
++    const macVars: Array<[string, string]> = [
++      ['--mac-accent-light', 'macAccentLight'],
++      ['--mac-accent-dark', 'macAccentDark'],
++      ['--mac-selection-light', 'macSelectionLight'],
++      ['--mac-selection-dark', 'macSelectionDark'],
++      ['--mac-focus-light', 'macFocusLight'],
++      ['--mac-focus-dark', 'macFocusDark'],
++      ['--mac-pop-up-chevron-light', 'macPopUpChevronLight'],
++      ['--mac-pop-up-chevron-dark', 'macPopUpChevronDark'],
++      ['--mac-switch-on-light', 'macSwitchOnLight'],
++      ['--mac-switch-off-light', 'macSwitchOffLight'],
++      ['--mac-switch-disabled-on-light', 'macSwitchDisabledOnLight'],
++      ['--mac-switch-disabled-off-light', 'macSwitchDisabledOffLight'],
++      ['--mac-switch-on-dark', 'macSwitchOnDark'],
++      ['--mac-switch-off-dark', 'macSwitchOffDark'],
++      ['--mac-switch-disabled-on-dark', 'macSwitchDisabledOnDark'],
++      ['--mac-switch-disabled-off-dark', 'macSwitchDisabledOffDark'],
++    ];
++    for (const [cssVar, key] of macVars) {
++      if (loadTimeData.valueExists(key)) {
++        macStyle.setProperty(cssVar, loadTimeData.getString(key));
++      }
++    }
++    if (loadTimeData.valueExists('macAccentLight')) {
++      document.documentElement.setAttribute('mac-settings', '');
++    }
++    if (loadTimeData.valueExists('macSwitchOnLight') &&
++        !!loadTimeData.getString('macSwitchOnLight')) {
++      document.documentElement.setAttribute('mac-switch-art', '');
++    }
++    // </if>
++
+     // <if expr="is_android">
+     this.addThemedColors_();
+     ColorChangeUpdater.forDocument().start();
+--- a/chrome/browser/resources/history/history_item.css
++++ b/chrome/browser/resources/history/history_item.css
+@@ -412,3 +412,31 @@ cr-checkbox::part(label-container) {
+     }
+   }
+ }
++
++:host-context(html[mac-settings]) #main-container {
++  min-height: 36px;
++}
++
++:host-context(html[mac-settings]) #background {
++  background-color: var(--browser-window-fill);
++  border-block-start: 1px solid var(--browser-hairline);
++  border-radius: 0;
++}
++
++:host-context(html[mac-settings]):host([is-card-start]) #background {
++  border-block-start: none;
++}
++
++:host-context(html[mac-settings]):hover #background {
++  background-color: light-dark(rgba(0, 0, 0, .03), rgba(255, 255, 255, .04));
++}
++
++:host-context(html[mac-settings]):host([selected]) #background {
++  background-color: var(--browser-selection);
++}
++
++:host-context(html[mac-settings]) #timeAccessed,
++:host-context(html[mac-settings]) #domain {
++  color: var(--cr-secondary-text-color);
++  font-size: 12px;
++}
+--- a/chrome/browser/resources/history/history_list.css
++++ b/chrome/browser/resources/history/history_list.css
+@@ -31,3 +31,14 @@ dialog [slot=body] {
+ .chunk {
+   overflow-clip-margin: 8px;
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: var(--browser-window-fill);
++}
++
++:host-context(html[mac-settings]) .history-cards {
++  border-radius: 10px;
++  border: 1px solid var(--browser-hairline);
++  margin-block-end: 14px;
++  overflow: hidden;
++}
+--- a/chrome/browser/resources/history/history_toolbar.css
++++ b/chrome/browser/resources/history/history_toolbar.css
+@@ -37,3 +37,8 @@ cr-toolbar-selection-overlay {
+ cr-toolbar-selection-overlay[show] {
+   opacity: 1;
+ }
++
++:host-context(html[mac-settings]) cr-toolbar,
++:host-context(html[mac-settings]) cr-toolbar-selection-overlay {
++  --cr-toolbar-height: 52px;
++}
+--- a/chrome/browser/resources/history/shared_style.css
++++ b/chrome/browser/resources/history/shared_style.css
+@@ -89,3 +89,33 @@ a {
+     padding-block: 8px;
+   }
+ }
++
++:host-context(html[mac-settings]) .history-cards {
++  background-color: var(--browser-window-fill);
++  border: none;
++  border-radius: 0;
++  box-shadow: none;
++}
++
++:host-context(html[mac-settings]) .card-title {
++  border-bottom: 1px solid var(--browser-hairline);
++  color: var(--cr-primary-text-color);
++  font-size: 13px;
++  font-weight: 600;
++  height: 36px;
++  letter-spacing: -.01em;
++  line-height: 36px;
++  padding: 0 16px;
++}
++
++:host-context(html[mac-settings]) .website-icon {
++  background-color: #fff;
++  background-position: center;
++  background-repeat: no-repeat;
++  background-size: 16px 16px;
++  border: 1px solid light-dark(rgba(0, 0, 0, .06), rgba(255, 255, 255, .14));
++  border-radius: 5px;
++  box-sizing: border-box;
++  height: 22px;
++  width: 22px;
++}
+--- a/chrome/browser/resources/history/shared_vars.css
++++ b/chrome/browser/resources/history/shared_vars.css
+@@ -41,3 +41,23 @@ html[webui-refresh-2026] {
+   --separator-color: var(--color-history-page-separator);
+   --sidebar-footer-text-color: var(--cr-color-history-page-text);
+ }
++
++html[mac-settings] {
++  --cr-default-font-family:
++      'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++  --cr-card-background-color: var(--browser-window-fill, light-dark(#fff, #1e1e1e));
++  --cr-card-border-radius: 0;
++  --cr-card-shadow: none;
++  --card-border-color: var(--browser-hairline);
++  --card-max-width: 1120px;
++  --card-padding-side: 24px;
++  --first-card-padding-top: 8px;
++  --history-item-time-color: var(--cr-secondary-text-color);
++  --interactive-color: var(--mac-accent);
++  --item-height: 36px;
++  --separator-color: var(--browser-hairline);
++  --side-bar-width: 220px;
++  --toolbar-height: 52px;
++  font-family: var(--cr-default-font-family);
++  font-size: 13px;
++}
+--- a/chrome/browser/resources/history/side_bar.css
++++ b/chrome/browser/resources/history/side_bar.css
+@@ -90,3 +90,40 @@ cr-icon {
+   margin-inline-end: 0;
+   margin-inline-start: 9px;
+ }
++
++:host-context(html[mac-settings]) {
++  background-color: var(--mac-sidebar);
++  border-inline-end: 1px solid var(--browser-hairline);
++  box-sizing: border-box;
++  padding: 8px;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item {
++  --cr-nav-menu-item-color: var(--cr-primary-text-color);
++  --cr-nav-menu-item-icon-color: var(--cr-secondary-text-color);
++  --cr-nav-menu-item-background-color-hover: light-dark(rgba(0, 0, 0, .05), rgba(255, 255, 255, .07));
++  --cr-nav-menu-item-background-color-selected: var(--mac-selection);
++  --cr-nav-menu-item-color-selected: #fff;
++  --cr-nav-menu-item-icon-color-selected: #fff;
++  border-radius: 7px;
++  color: var(--cr-primary-text-color);
++  font-size: 13px;
++  font-weight: 500;
++  min-height: 30px;
++  padding: 4px 10px;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item[selected] {
++  background-color: var(--mac-selection);
++  color: #fff;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item cr-ripple {
++  display: none;
++}
++
++:host-context(html[mac-settings]) cr-icon {
++  height: 16px;
++  margin-inline-end: 10px;
++  width: 16px;
++}
+--- a/chrome/browser/resources/pdf/elements/viewer_pdf_sidenav.css
++++ b/chrome/browser/resources/pdf/elements/viewer_pdf_sidenav.css
+@@ -14,9 +14,11 @@
+  * #css_wrapper_metadata_end */
+ 
+ :host {
+-  --sidenav-selected-tab-color: var(--google-blue-300);
++  --sidenav-selected-tab-color: #0a84ff;
++  --viewer-side-background-color: #252527;
+   background-color: var(--viewer-side-background-color);
+   display: flex;
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
+   height: 100%;
+   overflow: hidden;
+   width: 100%;
+--- a/chrome/browser/resources/pdf/elements/viewer_toolbar.css
++++ b/chrome/browser/resources/pdf/elements/viewer_toolbar.css
+@@ -10,7 +10,13 @@
+  * #css_wrapper_metadata_end */
+ 
+ :host {
+-  --viewer-pdf-toolbar-height: 36px;
++  --viewer-pdf-toolbar-background-color: rgba(36, 36, 38, .86);
++  --viewer-pdf-toolbar-height: 44px;
++  --cr-progress-active-color: #0a84ff;
++  -webkit-backdrop-filter: blur(20px);
++  backdrop-filter: blur(20px);
++  border-bottom: 1px solid rgba(255, 255, 255, .1);
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
+   position: relative;
+ }
+ 
+@@ -25,7 +31,7 @@
+   color: white;
+   display: flex;
+   height: var(--viewer-pdf-toolbar-height);
+-  padding: 0 8px;
++  padding: 0 12px;
+ }
+ 
+ #title {
+@@ -239,3 +245,7 @@ cr-action-menu hr {
+   border: none;
+   border-top: var(--cr-separator-line);
+ }
++
++#page-selector {
++  border-radius: 6px;
++}
+--- a/chrome/browser/resources/pdf/pdf_viewer.css
++++ b/chrome/browser/resources/pdf/pdf_viewer.css
+@@ -14,11 +14,14 @@
+  * #css_wrapper_metadata_end */
+ 
+ :host {
++  --viewer-border-color: rgba(255, 255, 255, .1);
+   --viewer-pdf-sidenav-width: 300px;
+   --viewer-pdf-sidenav-min-width: 180px;
+   --viewer-pdf-sidenav-icons-width: 64px;
++  background-color: #2c2c2e;
+   display: flex;
+   flex-direction: column;
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
+   height: 100%;
+   width: 100%;
+ }
+@@ -161,6 +164,7 @@ viewer-ink-host {
+    * can originate in the top-left corner, consistent with the expectations of
+    * the plugin.
+    */
++  background-color: #2c2c2e;
+   direction: ltr;
+   height: 100%;
+   overflow: auto;
+--- a/chrome/browser/resources/settings/appearance_page/appearance_layout_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_layout_page.html.ts
+@@ -50,6 +50,23 @@ export function getHtml(this: SettingsAp
+       label="$i18n{centeredLocationBar}">
+   </settings-toggle-button>
+   <settings-toggle-button class="hr"
++      ?hidden="${!this.showSafariSettings_()}"
++      pref-key="gallium.browser.safari_separate_tab_bar"
++      label="$i18n{safariSeparateTabBar}"
++      sub-label="$i18n{safariSeparateTabBarDescription}">
++  </settings-toggle-button>
++  <settings-toggle-button class="hr"
++      ?hidden="${!this.showSafariSettings_()}"
++      pref-key="gallium.browser.safari_color_in_tab_bar"
++      label="$i18n{safariColorInTabBar}"
++      sub-label="$i18n{safariColorInTabBarDescription}">
++  </settings-toggle-button>
++  <settings-toggle-button class="hr"
++      ?hidden="${!this.showSafariSettings_()}"
++      pref-key="gallium.browser.safari_always_show_titles"
++      label="$i18n{safariAlwaysShowTitles}">
++  </settings-toggle-button>
++  <settings-toggle-button class="hr"
+       pref-key="gallium.browser.minimal_location_bar"
+       label="$i18n{minimalLocationBar}">
+   </settings-toggle-button>
+--- a/chrome/browser/resources/settings/appearance_page/appearance_layout_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_layout_page.ts
+@@ -122,6 +122,10 @@ export class SettingsAppearanceLayoutPag
+     return this.browserLayoutPref_?.value !== BrowserLayout.COMPACT &&
+         this.browserLayoutPref_?.value !== BrowserLayout.SAFARI;
+   }
++
++  protected showSafariSettings_(): boolean {
++    return this.browserLayoutPref_?.value === BrowserLayout.SAFARI;
++  }
+ }
+ 
+ declare global {
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -357,7 +357,19 @@ source_set("webui_util") {
+ # enable_webui_ntp"; gate the target to where it was compiled inside :ui.
+ if (enable_extensions_core || enable_webui_ntp ||
+     enable_webui_contextual_tasks_composebox) {
+-  source_set("favicon_source") {
++if (is_mac) {
++  source_set("gallium_mac_appearance") {
++    public = [ "gallium_mac_appearance.h" ]
++    sources = [ "gallium_mac_appearance.mm" ]
++    deps = [
++      "//base",
++      "//content/public/browser",
++    ]
++    frameworks = [ "AppKit.framework" ]
++  }
++}
++
++source_set("favicon_source") {
+     sources = [ "favicon_source.cc" ]
+     public = [ "favicon_source.h" ]
+     public_deps = [
+--- a/chrome/browser/ui/webui/bookmarks/BUILD.gn
++++ b/chrome/browser/ui/webui/bookmarks/BUILD.gn
+@@ -67,6 +67,9 @@ if (!is_android) {
+     if (enable_extensions_core) {
+       deps += [ "//chrome/browser/ui/webui:managed_ui_handler" ]
+     }
++    if (is_mac) {
++      deps += [ "//chrome/browser/ui/webui:gallium_mac_appearance" ]
++    }
+   }
+ 
+   source_set("unit_tests") {
+--- a/chrome/browser/ui/webui/bookmarks/bookmarks_ui.cc
++++ b/chrome/browser/ui/webui/bookmarks/bookmarks_ui.cc
+@@ -18,6 +18,9 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/webui/bookmarks/bookmarks_message_handler.h"
+ #include "chrome/browser/ui/webui/favicon_source.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/webui/gallium_mac_appearance.h"
++#endif
+ #include "chrome/browser/ui/webui/managed_ui_handler.h"
+ #include "chrome/browser/ui/webui/metrics_handler.h"
+ #include "chrome/browser/ui/webui/page_not_available_for_guest/page_not_available_for_guest_ui.h"
+@@ -194,6 +197,9 @@ BookmarksUI::BookmarksUI(content::WebUI*
+   // Set up the chrome://bookmarks/ source.
+   Profile* profile = Profile::FromWebUI(web_ui);
+   auto* source = CreateAndAddBookmarksUIHTMLSource(profile);
++#if BUILDFLAG(IS_MAC)
++  gallium::AddMacWebUIAppearance(source);
++#endif
+   ManagedUIHandler::Initialize(web_ui, source);
+ 
+   content::URLDataSource::Add(
+--- a/chrome/browser/ui/webui/downloads/BUILD.gn
++++ b/chrome/browser/ui/webui/downloads/BUILD.gn
+@@ -43,6 +43,9 @@ source_set("downloads") {
+     "//chrome/browser/ui/webui:metrics_handler",
+     "//chrome/browser/ui/webui:theme_source",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/webui:gallium_mac_appearance" ]
++  }
+ 
+   if (!is_chromeos) {
+     deps += [ "//chrome/browser/download/bubble" ]
+--- a/chrome/browser/ui/webui/downloads/downloads_ui.cc
++++ b/chrome/browser/ui/webui/downloads/downloads_ui.cc
+@@ -24,6 +24,9 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/webui/downloads/downloads.mojom.h"
+ #include "chrome/browser/ui/webui/downloads/downloads_dom_handler.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/webui/gallium_mac_appearance.h"
++#endif
+ #include "chrome/browser/ui/webui/managed_ui_handler.h"
+ #include "chrome/browser/ui/webui/metrics_handler.h"
+ #include "chrome/browser/ui/webui/theme_source.h"
+@@ -278,6 +281,9 @@ DownloadsUI::DownloadsUI(content::WebUI*
+ 
+   // Set up the chrome://downloads/ source.
+   content::WebUIDataSource* source = CreateAndAddDownloadsUIHTMLSource(profile);
++#if BUILDFLAG(IS_MAC)
++  gallium::AddMacWebUIAppearance(source);
++#endif
+   ManagedUIHandler::Initialize(web_ui, source);
+   content::URLDataSource::Add(profile, std::make_unique<ThemeSource>(profile));
+ 
+--- a/chrome/browser/ui/webui/extensions/BUILD.gn
++++ b/chrome/browser/ui/webui/extensions/BUILD.gn
+@@ -73,6 +73,9 @@ if (enable_extensions_core) {
+       "//ui/webui",
+       "//ui/webui/tracked_element",
+     ]
++    if (is_mac) {
++      deps += [ "//chrome/browser/ui/webui:gallium_mac_appearance" ]
++    }
+     if (!is_android) {
+       deps += [
+         "//chrome/browser/ui/user_education",
+--- a/chrome/browser/ui/webui/extensions/extensions_ui.cc
++++ b/chrome/browser/ui/webui/extensions/extensions_ui.cc
+@@ -23,6 +23,9 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/webui/extensions/sidebar_promos.h"
+ #include "chrome/browser/ui/webui/favicon_source.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/webui/gallium_mac_appearance.h"
++#endif
+ #include "chrome/browser/ui/webui/managed_ui_handler.h"
+ #include "chrome/browser/ui/webui/metrics_handler.h"
+ #include "chrome/browser/ui/webui/page_not_available_for_guest/page_not_available_for_guest_ui.h"
+@@ -575,6 +578,9 @@ ExtensionsUI::ExtensionsUI(content::WebU
+                                         base::Unretained(this)));
+ 
+   source = CreateAndAddExtensionsSource(profile, *in_dev_mode_);
++#if BUILDFLAG(IS_MAC)
++  gallium::AddMacWebUIAppearance(source);
++#endif
+   ManagedUIHandler::Initialize(web_ui, source);
+ 
+   // Need to allow <object> elements so that the <extensionoptions> browser
+--- /dev/null
++++ b/chrome/browser/ui/webui/gallium_mac_appearance.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_WEBUI_GALLIUM_MAC_APPEARANCE_H_
++#define CHROME_BROWSER_UI_WEBUI_GALLIUM_MAC_APPEARANCE_H_
++
++namespace content {
++class WebUIDataSource;
++}
++
++namespace gallium {
++
++// Supplies native macOS system colors, 2x NSSwitch bitmaps, and pop-up chevron
++// artwork as loadTimeData entries on `source` so WebUIs adopt AppKit styling.
++void AddMacWebUIAppearance(content::WebUIDataSource* source);
++
++}  // namespace gallium
++
++#endif  // CHROME_BROWSER_UI_WEBUI_GALLIUM_MAC_APPEARANCE_H_
+--- /dev/null
++++ b/chrome/browser/ui/webui/gallium_mac_appearance.mm
+@@ -0,0 +1,135 @@
++// Copyright 2026 The Gallium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/webui/gallium_mac_appearance.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++#include <string>
++
++#include "base/strings/strcat.h"
++#include "base/strings/stringprintf.h"
++#include "content/public/browser/web_ui_data_source.h"
++
++namespace gallium {
++namespace {
++
++std::string ToCssColor(NSColor* color) {
++  NSColor* rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
++  if (!rgb) {
++    return {};
++  }
++  return base::StringPrintf(
++      "rgb(%d %d %d / %.3f)",
++      static_cast<int>(std::lround(rgb.redComponent * 255)),
++      static_cast<int>(std::lround(rgb.greenComponent * 255)),
++      static_cast<int>(std::lround(rgb.blueComponent * 255)),
++      rgb.alphaComponent);
++}
++
++NSBitmapImageRep* MakeControlBitmap(NSSize size) {
++  constexpr int kScale = 2;
++  NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc]
++      initWithBitmapDataPlanes:nullptr
++                    pixelsWide:std::ceil(size.width * kScale)
++                    pixelsHigh:std::ceil(size.height * kScale)
++                 bitsPerSample:8
++               samplesPerPixel:4
++                      hasAlpha:YES
++                      isPlanar:NO
++                colorSpaceName:NSDeviceRGBColorSpace
++                   bytesPerRow:0
++                  bitsPerPixel:0];
++  bitmap.size = size;
++  return bitmap;
++}
++
++std::string EncodeControlBitmap(NSBitmapImageRep* bitmap) {
++  NSData* png = [bitmap representationUsingType:NSBitmapImageFileTypePNG
++                                     properties:@{}];
++  NSString* encoded = [png base64EncodedStringWithOptions:0];
++  if (!encoded.length) {
++    return {};
++  }
++  return base::StrCat({"url(data:image/png;base64,", encoded.UTF8String, ")"});
++}
++
++std::string RenderSwitch(NSAppearance* appearance, bool checked, bool enabled) {
++  NSSwitch* control = [[NSSwitch alloc] init];
++  control.appearance = appearance;
++  control.controlSize = NSControlSizeMini;
++  control.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
++  control.enabled = enabled;
++  [control sizeToFit];
++  [control layoutSubtreeIfNeeded];
++
++  NSRect bounds = control.bounds;
++  NSBitmapImageRep* bitmap = MakeControlBitmap(bounds.size);
++  if (!bitmap) {
++    return {};
++  }
++  [control cacheDisplayInRect:bounds toBitmapImageRep:bitmap];
++  return EncodeControlBitmap(bitmap);
++}
++
++std::string RenderPopUpChevron() {
++  NSImage* symbol =
++      [NSImage imageWithSystemSymbolName:@"chevron.up.chevron.down"
++                accessibilityDescription:nil];
++  NSImageSymbolConfiguration* config = [[NSImageSymbolConfiguration
++      configurationWithPointSize:9
++                          weight:NSFontWeightSemibold]
++      configurationByApplyingConfiguration:[NSImageSymbolConfiguration
++                                               configurationWithPaletteColors:@[
++                                                 NSColor.labelColor
++                                               ]]];
++  symbol = [symbol imageWithSymbolConfiguration:config];
++  constexpr CGFloat kSize = 20;
++  NSBitmapImageRep* bitmap = MakeControlBitmap(NSMakeSize(kSize, kSize));
++  if (!symbol || !bitmap) {
++    return {};
++  }
++
++  [NSGraphicsContext saveGraphicsState];
++  NSGraphicsContext.currentContext =
++      [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
++  [NSColor.quaternaryLabelColor setFill];
++  [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0, 0, kSize, kSize)] fill];
++  NSSize glyph = symbol.size;
++  [symbol drawInRect:NSMakeRect((kSize - glyph.width) / 2,
++                                (kSize - glyph.height) / 2, glyph.width,
++                                glyph.height)];
++  [NSGraphicsContext restoreGraphicsState];
++  return EncodeControlBitmap(bitmap);
++}
++
++}  // namespace
++
++void AddMacWebUIAppearance(content::WebUIDataSource* source) {
++  for (bool dark : {false, true}) {
++    NSAppearance* appearance = [NSAppearance
++        appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
++    const char* suffix = dark ? "Dark" : "Light";
++    [appearance performAsCurrentDrawingAppearance:^{
++      source->AddString(base::StrCat({"macAccent", suffix}),
++                        ToCssColor(NSColor.controlAccentColor));
++      source->AddString(base::StrCat({"macSelection", suffix}),
++                        ToCssColor(NSColor.selectedContentBackgroundColor));
++      source->AddString(base::StrCat({"macFocus", suffix}),
++                        ToCssColor(NSColor.keyboardFocusIndicatorColor));
++      source->AddString(base::StrCat({"macPopUpChevron", suffix}),
++                        RenderPopUpChevron());
++    }];
++    for (bool enabled : {false, true}) {
++      for (bool checked : {false, true}) {
++        source->AddString(base::StrCat({"macSwitch", enabled ? "" : "Disabled",
++                                        checked ? "On" : "Off", suffix}),
++                          RenderSwitch(appearance, checked, enabled));
++      }
++    }
++  }
++}
++
++}  // namespace gallium
+--- a/chrome/browser/ui/webui/history/BUILD.gn
++++ b/chrome/browser/ui/webui/history/BUILD.gn
+@@ -124,6 +124,9 @@ source_set("history") {
+       "//ui/webui/resources/cr_components/history_embeddings:mojo_bindings",
+     ]
+   }
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/webui:gallium_mac_appearance" ]
++  }
+ }
+ 
+ source_set("unit_tests") {
+--- a/chrome/browser/ui/webui/history/history_ui.cc
++++ b/chrome/browser/ui/webui/history/history_ui.cc
+@@ -24,6 +24,9 @@
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/webui/cr_components/history/history_util.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/webui/gallium_mac_appearance.h"
++#endif
+ #include "chrome/browser/ui/webui/history/browsing_history_handler.h"
+ #include "chrome/browser/ui/webui/history/history_login_handler.h"
+ #include "chrome/browser/ui/webui/history/history_ui_platform_handlers.h"
+@@ -196,6 +199,9 @@ HistoryUI::HistoryUI(content::WebUI* web
+   Profile* profile = Profile::FromWebUI(web_ui);
+   content::WebUIDataSource* data_source =
+       CreateAndAddHistoryUIHTMLSource(profile);
++#if BUILDFLAG(IS_MAC)
++  gallium::AddMacWebUIAppearance(data_source);
++#endif
+   history::InitializePlatformHandlers(web_ui, data_source);
+   history::InitializePlatformRegistrars(
+       pref_change_registrar_, profile,
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -643,6 +643,13 @@ void AddAppearanceStrings(content::WebUI
+       {"browserLayoutClassic", IDS_SETTINGS_BROWSER_LAYOUT_CLASSIC},
+       {"browserLayoutDynamic", IDS_SETTINGS_BROWSER_LAYOUT_DYNAMIC},
+       {"browserLayoutSafari", IDS_SETTINGS_BROWSER_LAYOUT_SAFARI},
++      {"safariSeparateTabBar", IDS_SETTINGS_SAFARI_SEPARATE_TAB_BAR},
++      {"safariSeparateTabBarDescription",
++       IDS_SETTINGS_SAFARI_SEPARATE_TAB_BAR_DESCRIPTION},
++      {"safariColorInTabBar", IDS_SETTINGS_SAFARI_COLOR_IN_TAB_BAR},
++      {"safariColorInTabBarDescription",
++       IDS_SETTINGS_SAFARI_COLOR_IN_TAB_BAR_DESCRIPTION},
++      {"safariAlwaysShowTitles", IDS_SETTINGS_SAFARI_ALWAYS_SHOW_TITLES},
+       {"browserLayoutCompact", IDS_SETTINGS_BROWSER_LAYOUT_COMPACT},
+       {"browserLayoutVertical", IDS_SETTINGS_BROWSER_LAYOUT_VERTICAL},
+       {"tabStripRightAlign", IDS_SETTINGS_TAB_STRIP_RIGHT_ALIGN},
+--- a/components/gallium_onboarding/src/app.css
++++ b/components/gallium_onboarding/src/app.css
+@@ -155,3 +155,51 @@ h2 {
+         justify-content: center;
+     }
+ }
++
++:root {
++    --font: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++    --primary: #1d1d1f;
++    --secondary: #6e6e73;
++    --tertiary: #8e8e93;
++    --white: #fff;
++    --helium-blue: #007aff;
++    --helium-blue-hover: #0071eb;
++    --helium-blue-press: #0062cc;
++    --bg-surface: #fff;
++    --bg-gradient-start: #f5f5f7;
++    --bg-gradient-end: #ececee;
++    --intro-gradient-start: #f5f5f7;
++    --intro-gradient-end: #ececee;
++    --tooltip-bg: #e5e5ea;
++    --tooltip-shadow: rgba(0, 0, 0, .14);
++    --helium-elevated: #007aff;
++    --helium-elevated-5: color-mix(in srgb, #007aff 5%, transparent);
++    --helium-elevated-7: color-mix(in srgb, #007aff 7%, transparent);
++    --helium-elevated-10: color-mix(in srgb, #007aff 10%, transparent);
++    --helium-elevated-15: color-mix(in srgb, #007aff 15%, transparent);
++    --helium-elevated-20: color-mix(in srgb, #007aff 20%, transparent);
++    --helium-elevated-25: color-mix(in srgb, #007aff 25%, transparent);
++    --helium-elevated-30: color-mix(in srgb, #007aff 30%, transparent);
++    --helium-elevated-40: color-mix(in srgb, #007aff 40%, transparent);
++    --helium-elevated-50: color-mix(in srgb, #007aff 50%, transparent);
++}
++
++@media (prefers-color-scheme: dark) {
++    :root {
++        --primary: #f5f5f7;
++        --secondary: #98989d;
++        --tertiary: #8e8e93;
++        --white: #fff;
++        --helium-blue: #0a84ff;
++        --helium-blue-hover: #2994ff;
++        --helium-blue-press: #0070e0;
++        --bg-surface: #28282a;
++        --bg-gradient-start: #1e1e1e;
++        --bg-gradient-end: #1c1c1e;
++        --intro-gradient-start: #1e1e1e;
++        --intro-gradient-end: #242426;
++        --tooltip-bg: #3a3a3c;
++        --tooltip-shadow: rgba(0, 0, 0, .35);
++        --helium-elevated: #0a84ff;
++    }
++}
+--- a/components/neterror/resources/neterror.css
++++ b/components/neterror/resources/neterror.css
+@@ -701,3 +701,58 @@ html[dir='rtl'].offline .icon-offline {
+     display: none;
+   }
+ }
++
++html,
++body {
++  background-color: light-dark(#f5f5f7, #1e1e1e);
++  color: light-dark(#6e6e73, #98989d);
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++}
++
++h1 {
++  color: light-dark(#1d1d1f, #f5f5f7);
++  font-size: 20px;
++  font-weight: 600;
++  letter-spacing: -.015em;
++}
++
++.interstitial-wrapper {
++  text-align: center;
++}
++
++.interstitial-wrapper p,
++.suggestion-body {
++  color: light-dark(#6e6e73, #98989d);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.blue-button,
++button.primary-button {
++  background: light-dark(#007aff, #0a84ff);
++  border: none;
++  border-radius: 999px;
++  color: #fff;
++  font-family: inherit;
++  font-size: 13px;
++  font-weight: 500;
++  padding: 6px 16px;
++}
++
++.secondary-button,
++#details-button {
++  background: light-dark(#e5e5ea, #3a3a3c);
++  border: none;
++  border-radius: 999px;
++  color: light-dark(#1d1d1f, #f5f5f7);
++  font-family: inherit;
++  font-size: 13px;
++  font-weight: 500;
++  padding: 6px 14px;
++  text-transform: none;
++}
++
++a,
++.link-button {
++  color: light-dark(#007aff, #0a84ff);
++}
+--- a/components/security_interstitials/core/common/resources/interstitial_common.css
++++ b/components/security_interstitials/core/common/resources/interstitial_common.css
+@@ -508,3 +508,16 @@ input[type=checkbox]:checked ~ .checkbox
+     padding-inline-start: 0;
+   }
+ }
++
++button,
++.nav-wrapper .secondary-button {
++  border-radius: 999px;
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
++  font-size: 13px;
++  font-weight: 500;
++}
++
++.interstitial-wrapper h1 {
++  font-weight: 600;
++  letter-spacing: -.015em;
++}
+--- a/components/security_interstitials/core/common/resources/interstitial_core.css
++++ b/components/security_interstitials/core/common/resources/interstitial_core.css
+@@ -11,32 +11,35 @@ body {
+   --error-code-color: var(--google-gray-700);
+   --google-blue-50: rgb(232, 240, 254);
+   --google-blue-100: rgb(210, 227, 252);
+-  --google-blue-300: rgb(138, 180, 248);
+-  --google-blue-600: rgb(26, 115, 232);
+-  --google-blue-700: rgb(25, 103, 210);
+-  --google-gray-100: rgb(241, 243, 244);
+-  --google-gray-300: rgb(218, 220, 224);
+-  --google-gray-500: rgb(154, 160, 166);
+-  --google-gray-50: rgb(248, 249, 250);
+-  --google-gray-600: rgb(128, 134, 139);
+-  --google-gray-700: rgb(95, 99, 104);
+-  --google-gray-800: rgb(60, 64, 67);
+-  --google-gray-900: rgb(32, 33, 36);
+-  --heading-color: var(--google-gray-900);
+-  --link-color: rgb(88, 88, 88);
+-  --primary-button-fill-color-active: var(--google-blue-700);
+-  --primary-button-fill-color: var(--google-blue-600);
++  --google-blue-300: #0a84ff;
++  --google-blue-600: #007aff;
++  --google-blue-700: #0064e1;
++  --google-gray-100: #f2f2f7;
++  --google-gray-300: #d1d1d6;
++  --google-gray-500: #98989d;
++  --google-gray-50: #f5f5f7;
++  --google-gray-600: #8e8e93;
++  --google-gray-700: #6e6e73;
++  --google-gray-800: #3a3a3c;
++  --google-gray-900: #1e1e1e;
++  --background-color: #f5f5f7;
++  --error-code-color: #6e6e73;
++  --heading-color: #1d1d1f;
++  --link-color: #007aff;
++  --primary-button-fill-color-active: #0064e1;
++  --primary-button-fill-color: #007aff;
+   --primary-button-text-color: #fff;
+-  --quiet-background-color: rgb(247, 247, 247);
+-  --secondary-button-border-color: var(--google-gray-500);
+-  --secondary-button-fill-color: #fff;
+-  --secondary-button-hover-border-color: var(--google-gray-600);
+-  --secondary-button-hover-fill-color: var(--google-gray-50);
+-  --secondary-button-text-color: var(--google-gray-700);
+-  --small-link-color: var(--google-gray-700);
+-  --text-color: var(--google-gray-700);
++  --quiet-background-color: #f5f5f7;
++  --secondary-button-border-color: rgba(0, 0, 0, .12);
++  --secondary-button-fill-color: #e5e5ea;
++  --secondary-button-hover-border-color: rgba(0, 0, 0, .18);
++  --secondary-button-hover-fill-color: #dcdce2;
++  --secondary-button-text-color: #1d1d1f;
++  --small-link-color: #007aff;
++  --text-color: #6e6e73;
+   background: var(--background-color);
+   color: var(--text-color);
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
+   word-wrap: break-word;
+ }
+ 
+--- a/components/webui/flags/resources/app.css
++++ b/components/webui/flags/resources/app.css
+@@ -18,17 +18,17 @@
+   --ease-in-out: cubic-bezier(0.4, 0.0, 0.2, 1);
+   --shadow-color: rgba(0, 0, 0, 0.1);
+ 
+-  --gallium-blue: #3450d1;
++  --gallium-blue: light-dark(#007aff, #0a84ff);
+ 
+-  --google-blue-300-rgb: 174, 201, 255; /* #aec9ff */
++  --google-blue-300-rgb: 100, 178, 255;
+   --google-blue-300: rgb(var(--google-blue-300-rgb));
+-  --google-blue-400-rgb: 144, 177, 255; /* #90b1ff */
++  --google-blue-400-rgb: 64, 156, 255;
+   --google-blue-400: rgb(var(--google-blue-400-rgb));
+-  --google-blue-500-rgb: 114, 150, 255; /* #7296ff */
++  --google-blue-500-rgb: 10, 132, 255;
+   --google-blue-500: rgb(var(--google-blue-500-rgb));
+-  --google-blue-600-rgb: 85, 120, 244; /* #5578f4 */
++  --google-blue-600-rgb: 0, 122, 255;
+   --google-blue-600: rgb(var(--google-blue-600-rgb));
+-  --google-blue-700-rgb: 58, 88, 218; /* #3a58da */
++  --google-blue-700-rgb: 0, 100, 225;
+   --google-blue-700: rgb(var(--google-blue-700-rgb));
+ 
+   --google-grey-100: rgb(241, 243, 244);
+@@ -44,34 +44,35 @@
+   --google-red-300: rgb(242, 139, 130);
+   --google-red-700: rgb(197, 34, 31);
+ 
+-  --interactive-color: var(--google-blue-600);
+-  --primary-color: var(--google-grey-900);
+-  --secondary-color: var(--google-grey-700);
+-  --warning-color: var(--google-red-700);
+-
+-  --focus-shadow-color: var(--gallium-blue);
+-  --input-background: var(--google-grey-100);
+-  --link-color: var(--google-blue-700);
+-  --separator-color: rgba(0, 0, 0, .06);
+-  --toolbar-color: white;
++  --interactive-color: light-dark(#007aff, #0a84ff);
++  --primary-color: light-dark(#1d1d1f, #f5f5f7);
++  --secondary-color: light-dark(#6e6e73, #98989d);
++  --warning-color: light-dark(#ff3b30, #ff453a);
++
++  --focus-shadow-color: light-dark(rgba(0, 103, 244, .5), rgba(26, 169, 255, .5));
++  --input-background: light-dark(rgba(0, 0, 0, .06), rgba(255, 255, 255, .08));
++  --link-color: light-dark(#007aff, #0a84ff);
++  --separator-color: light-dark(rgba(0, 0, 0, .08), rgba(255, 255, 255, .1));
++  --toolbar-color: light-dark(#f6f6f6, #2a2a2c);
+ 
+-  background: white;
++  background: light-dark(#ececec, #1e1e1e);
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
+ }
+ 
+ @media (prefers-color-scheme: dark) {
+   :host {
+-    --interactive-color: var(--google-blue-300);
+-    --primary-color: var(--google-grey-200);
+-    --secondary-color: var(--google-grey-500);
+-    --warning-color: var(--google-red-300);
+-
+-    --focus-shadow-color: var(--google-blue-400);
+-    --input-background: rgba(0, 0, 0, .3);
+-    --link-color: var(--google-blue-300);
++    --interactive-color: #0a84ff;
++    --primary-color: #f5f5f7;
++    --secondary-color: #98989d;
++    --warning-color: #ff453a;
++
++    --focus-shadow-color: rgba(26, 169, 255, .5);
++    --input-background: rgba(255, 255, 255, .08);
++    --link-color: #0a84ff;
+     --separator-color: rgba(255, 255, 255, .1);
+-    --toolbar-color: var(--google-grey-900-white-4-percent);
++    --toolbar-color: #2a2a2c;
+ 
+-    background: var(--google-grey-900);
++    background: #1e1e1e;
+   }
+ }
+ 
+@@ -82,8 +83,9 @@ a {
+ 
+ h1 {
+   color: var(--primary-color);
+-  font-size: 1.4625rem;
+-  font-weight: 400;
++  font-size: 20px;
++  font-weight: 600;
++  letter-spacing: -.02em;
+   margin-top: 0;
+   padding: 0;
+ }
+@@ -102,10 +104,13 @@ button {
+ 
+ #flagsTemplate {
+   --side-padding: 20px;
++  background: light-dark(#fff, #28282a);
++  border: 1px solid var(--separator-color);
++  border-radius: 10px;
+   box-sizing: border-box;
+-  padding: 1rem var(--side-padding) 8px;
+-  margin: 0 auto;
++  margin: 16px auto 24px;
+   max-width: calc(700px + 2 * var(--side-padding));
++  padding: 16px var(--side-padding) 16px;
+   width: 100%;
+ }
+ 
+@@ -131,7 +136,7 @@ button {
+ 
+ @media (prefers-color-scheme: dark) {
+   #flagsTemplate {
+-    background: rgba(255, 255, 255, .04);
++    background: #28282a;
+   }
+ }
+ 
+@@ -151,10 +156,18 @@ button {
+ 
+ #header {
+   background: var(--toolbar-color);
+-  box-shadow: 0 2px 2px 0 var(--shadow-color);
++  border-bottom: 1px solid var(--separator-color);
++  box-shadow: none;
+   box-sizing: border-box;
+ }
+ 
++cr-button {
++  border-radius: 999px;
++  font-family: inherit;
++  font-size: 13px;
++  font-weight: 500;
++}
++
+ @media (prefers-color-scheme: dark) {
+   #header {
+     border-bottom: 1px solid var(--separator-color);
+@@ -189,13 +202,13 @@ button {
+ 
+ #search {
+   background: var(--input-background)
+-      url(chrome://resources/images/icon_search.svg) no-repeat 8px 50%;
+-  border: 1px solid transparent;
+-  border-radius: 8px;
++      url(chrome://resources/images/icon_search.svg) no-repeat 10px 50%;
++  border: 1px solid light-dark(rgba(0, 0, 0, .08), rgba(255, 255, 255, .12));
++  border-radius: 999px;
+   box-sizing: border-box;
+   color: inherit;
+-  font-size: 14px;
+-  padding: 9px 38px;
++  font-size: 13px;
++  padding: 6px 34px;
+   width: 100%;
+ }
+ 
+@@ -305,8 +318,9 @@ cr-tabs {
+ /* Restart tray. */
+ #needs-restart {
+   background: var(--toolbar-color);
++  border-top: 1px solid var(--separator-color);
+   bottom: 0;
+-  box-shadow: 0 -2px 2px 0 var(--shadow-color);
++  box-shadow: 0 -4px 16px rgba(0, 0, 0, .1);
+   box-sizing: border-box;
+   left: 0;
+   opacity: 0;
+--- a/components/webui/flags/resources/experiment.css
++++ b/components/webui/flags/resources/experiment.css
+@@ -26,7 +26,9 @@
+ }
+ 
+ .experiment {
++  border-bottom: 1px solid var(--separator-color);
+   color: var(--secondary-color);
++  font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif;
+   line-height: 1.45;
+   width: 100%;
+ }
+@@ -34,7 +36,7 @@
+ .experiment .flex-container {
+   display: flex;
+   gap: 8px;
+-  padding: 0.8em 4px 16px 0;
++  padding: 12px 4px;
+ }
+ 
+ .experiment .flex-container .flex:first-child {
+@@ -48,8 +50,8 @@
+ .experiment-name {
+   color: var(--primary-color);
+   display: inline-block;
+-  font-size: .8125rem;
+-  font-weight: 500;
++  font-size: 13px;
++  font-weight: 600;
+   line-height: 1.5;
+   margin: 0;
+   padding: 0;
+@@ -100,22 +102,25 @@
+ }
+ 
+ select {
+-  background: white;
+-  border: 1px solid var(--link-color);
+-  color: var(--link-color);
+-  font-size: .8125rem;
+-  height: 1.8rem;
++  background: light-dark(#fff, #3a3a3c);
++  border: .5px solid light-dark(rgba(0, 0, 0, .14), rgba(255, 255, 255, .18));
++  border-radius: 6px;
++  box-shadow: 0 .5px 1px rgba(0, 0, 0, .08);
++  color: var(--primary-color);
++  font-family: inherit;
++  font-size: 12px;
++  height: 24px;
+   letter-spacing: .01em;
+   max-width: 150px;
++  padding-inline: 8px;
+   text-align-last: center;
+   width: 100%;
+-  border-radius: 6px;
+ }
+ 
+ @media (prefers-color-scheme: dark) {
+   select {
+     background: var(--input-background);
+-    border: none;
++    border: .5px solid rgba(255, 255, 255, .18);
+     color: var(--primary-color);
+   }
+ 
+@@ -145,7 +150,8 @@ input {
+ 
+ :host(:not([is-default_])) select {
+   background: var(--link-color);
+-  color: white;
++  border-color: var(--link-color);
++  color: #fff;
+ }
+ 
+ :host(:not([is-default_])) option {
+@@ -155,7 +161,7 @@ input {
+ 
+ @media (prefers-color-scheme: dark) {
+   :host(:not([is-default_])) select {
+-    color: var(--google-grey-900);
++    color: #fff;
+   }
+ 
+   :host(:not([is-default_])) option {
+--- a/ui/gfx/color_palette.h
++++ b/ui/gfx/color_palette.h
+@@ -18,12 +18,12 @@ constexpr SkColor kPlaceholderColor = SK
+ constexpr SkColor kGoogleBlue050 = SkColorSetRGB(0xEE, 0xF5, 0xFF);
+ constexpr SkColor kGoogleBlue100 = SkColorSetRGB(0xE1, 0xED, 0xFF);
+ constexpr SkColor kGoogleBlue200 = SkColorSetRGB(0xCA, 0xDD, 0xFF);
+-constexpr SkColor kGoogleBlue300 = SkColorSetRGB(0xAE, 0xC9, 0xFF);
+-constexpr SkColor kGoogleBlue400 = SkColorSetRGB(0x90, 0xB1, 0xFF);
+-constexpr SkColor kGoogleBlue500 = SkColorSetRGB(0x72, 0x96, 0xFF);
+-constexpr SkColor kGoogleBlue600 = SkColorSetRGB(0x55, 0x78, 0xF4);
+-constexpr SkColor kGoogleBlue700 = SkColorSetRGB(0x3A, 0x58, 0xDA);
+-constexpr SkColor kGoogleBlue800 = SkColorSetRGB(0x24, 0x39, 0xB5);
++constexpr SkColor kGoogleBlue300 = SkColorSetRGB(0x64, 0xAE, 0xFF);
++constexpr SkColor kGoogleBlue400 = SkColorSetRGB(0x40, 0x9C, 0xFF);
++constexpr SkColor kGoogleBlue500 = SkColorSetRGB(0x0A, 0x84, 0xFF);
++constexpr SkColor kGoogleBlue600 = SkColorSetRGB(0x00, 0x7A, 0xFF);
++constexpr SkColor kGoogleBlue700 = SkColorSetRGB(0x00, 0x62, 0xCC);
++constexpr SkColor kGoogleBlue800 = SkColorSetRGB(0x00, 0x4A, 0x99);
+ constexpr SkColor kGoogleBlue900 = SkColorSetRGB(0x12, 0x1A, 0x86);
+ 
+ constexpr SkColor kGoogleRed050 = SkColorSetRGB(0xFC, 0xE8, 0xE6);
+--- a/ui/webui/resources/cr_elements/cr_button/cr_button.css
++++ b/ui/webui/resources/cr_elements/cr_button/cr_button.css
+@@ -210,3 +210,27 @@ cr-ripple { z-index: 1; }
+     display: none;
+   }
+ }
++
++:host-context(html[mac-settings]):host(:not(.floating-button)) {
++  --cr-button-background-color: light-dark(#fff, #3a3a3c);
++  --cr-button-border: .5px solid light-dark(rgba(0, 0, 0, .14), rgba(255, 255, 255, .16));
++  --cr-button-text-color: light-dark(#1d1d1f, #f5f5f7);
++  border-radius: 6px;
++  box-shadow: 0 .5px 1px rgba(0, 0, 0, .08);
++  font-family: var(--cr-default-font-family);
++  font-size: 13px;
++  font-weight: 500;
++  height: 24px;
++  min-height: 24px;
++  padding-inline: 11px;
++}
++
++:host-context(html[mac-settings]):host(:not(.floating-button):not(.action-button):hover) {
++  --cr-button-background-color: light-dark(#f7f7f7, #48484a);
++}
++
++:host-context(html[mac-settings]):host(.action-button:not(.floating-button)) {
++  --cr-button-background-color: var(--mac-accent);
++  --cr-button-border: .5px solid rgba(0, 0, 0, .08);
++  --cr-button-text-color: #fff;
++}
+--- a/ui/webui/resources/cr_elements/cr_checkbox/cr_checkbox.css
++++ b/ui/webui/resources/cr_elements/cr_checkbox/cr_checkbox.css
+@@ -194,3 +194,32 @@
+   overflow: hidden;
+   width: 0;
+ }
++
++:host-context(html[mac-settings]) {
++  --cr-checkbox-checked-box-color: var(--mac-accent);
++  --cr-checkbox-mark-color: #fff;
++  --cr-checkbox-size: 15px;
++  --cr-checkbox-unchecked-box-color: transparent;
++}
++
++:host-context(html[mac-settings]) #checkbox {
++  background-color: light-dark(#fff, #3a3a3c);
++  border: 1px solid light-dark(rgba(0, 0, 0, .24), rgba(255, 255, 255, .26));
++  border-radius: 4px;
++  box-shadow: 0 .5px 1px rgba(0, 0, 0, .08);
++}
++
++:host-context(html[mac-settings]):host([checked]) #checkbox {
++  background-color: var(--mac-accent);
++  border-color: var(--mac-accent);
++}
++
++:host-context(html[mac-settings]) #hover-layer,
++:host-context(html[mac-settings]) #ink {
++  display: none;
++}
++
++:host-context(html[mac-settings]) #checkbox:focus-visible {
++  outline: 2.5px solid var(--mac-focus);
++  outline-offset: 1px;
++}
+--- a/ui/webui/resources/cr_elements/cr_dialog/cr_dialog.css
++++ b/ui/webui/resources/cr_elements/cr_dialog/cr_dialog.css
+@@ -175,10 +175,22 @@ dialog::backdrop {
+   }
+ 
+   :host-context(html:not([gallium-stock-style])) dialog::backdrop {
+-    background-color: rgba(20, 16, 30, .32);
++    background-color: rgba(0, 0, 0, .28);
+   }
+ 
+   :host-context(html:not([gallium-stock-style])) ::slotted([slot=title]) {
+     font-weight: 650;
+   }
+ }
++
++:host-context(html[mac-settings]) dialog {
++  border-radius: 14px;
++  box-shadow: 0 0 0 .5px light-dark(rgba(0, 0, 0, .12), rgba(255, 255, 255, .18)),
++      0 18px 48px rgba(0, 0, 0, .3);
++}
++
++:host-context(html[mac-settings]) ::slotted([slot=title]) {
++  font-family: var(--cr-default-font-family);
++  font-size: 14px;
++  font-weight: 600;
++}
+--- a/ui/webui/resources/cr_elements/cr_radio_button/cr_radio_button_style_lit.css
++++ b/ui/webui/resources/cr_elements/cr_radio_button/cr_radio_button_style_lit.css
+@@ -188,3 +188,37 @@ paper-ripple {
+ :host([checked]) paper-ripple {
+   color: var(--cr-radio-button-checked-ripple-color);
+ }
++
++:host-context(html[mac-settings]) {
++  --cr-radio-button-checked-color: var(--mac-accent);
++  --cr-radio-button-label-spacing: 10px;
++  --cr-radio-button-size: 15px;
++  gap: 10px;
++}
++
++:host-context(html[mac-settings]) .disc-border {
++  background-color: light-dark(#fff, #3a3a3c);
++  border: 1px solid light-dark(rgba(0, 0, 0, .24), rgba(255, 255, 255, .28));
++  box-shadow: 0 .5px 1px rgba(0, 0, 0, .08);
++}
++
++:host-context(html[mac-settings]):host([checked]) .disc-border {
++  background-color: var(--mac-accent);
++  border-color: var(--mac-accent);
++}
++
++:host-context(html[mac-settings]):host([checked]) .disc {
++  background-color: #fff;
++  transform: scale(.45);
++}
++
++:host-context(html[mac-settings]) #overlay,
++:host-context(html[mac-settings]) cr-ripple,
++:host-context(html[mac-settings]) paper-ripple {
++  display: none;
++}
++
++:host-context(html[mac-settings]) #button:focus-visible .disc-border {
++  outline: 2.5px solid var(--mac-focus);
++  outline-offset: 1px;
++}
+--- a/ui/webui/resources/cr_elements/cr_shared_vars.css
++++ b/ui/webui/resources/cr_elements/cr_shared_vars.css
+@@ -385,13 +385,46 @@ html[webui-refresh-2026] {
+ @supports (color: light-dark(white, black)) {
+   html:not([gallium-stock-style]) {
+     color-scheme: light dark;
+-    --browser-control-fill: light-dark(#eeedf2, #38363f);
+-    --browser-panel-fill: light-dark(#f8f7fa, #292830);
+-    --browser-window-fill: light-dark(#fcfbfd, #212027);
+-    --browser-accent: light-dark(#5849a4, #c2b5ff);
+-    --browser-accent-label: light-dark(white, #282044);
+-    --browser-selection: light-dark(#e9e4fa, #443a60);
+-    --browser-hairline: light-dark(#dedbe5, #46434e);
+-    --cr-focus-outline-color: var(--browser-accent);
++    --mac-accent: light-dark(var(--mac-accent-light, #007aff),
++                             var(--mac-accent-dark, #0a84ff));
++    --mac-selection: light-dark(var(--mac-selection-light, #0064e1),
++                                var(--mac-selection-dark, #0059d1));
++    --mac-focus: light-dark(var(--mac-focus-light, #0067f480),
++                            var(--mac-focus-dark, #1aa9ff80));
++    --mac-sidebar: light-dark(#efefef, #272727);
++    --mac-neutral-fill: light-dark(#0000000e, #ffffff1c);
++    --mac-button-edge: light-dark(#00000012, #ffffff20);
++    --mac-pop-up-chevron: var(--mac-pop-up-chevron-light);
++    --mac-switch-on: var(--mac-switch-on-light, none);
++    --mac-switch-off: var(--mac-switch-off-light, none);
++    --mac-switch-disabled-on: var(--mac-switch-disabled-on-light, none);
++    --mac-switch-disabled-off: var(--mac-switch-disabled-off-light, none);
++    --browser-control-fill: light-dark(#e8e8ed, #3a3a3c);
++    --browser-panel-fill: light-dark(#f5f5f7, #2c2c2e);
++    --browser-window-fill: light-dark(#fff, #1e1e1e);
++    --browser-accent: var(--mac-accent);
++    --browser-accent-label: #fff;
++    --browser-selection: light-dark(#dbeaff, #0a3c78);
++    --browser-hairline: light-dark(#e5e5ea, #38383a);
++    --cr-focus-outline-color: var(--mac-focus);
++    --cr-primary-text-color: light-dark(#1d1d1f, #f5f5f7);
++    --cr-secondary-text-color: light-dark(#6e6e73, #98989d);
++    --cr-fallback-color-on-surface: light-dark(#1d1d1f, #f5f5f7);
++    --cr-fallback-color-on-surface-variant: light-dark(#6e6e73, #98989d);
++    --cr-fallback-color-on-surface-subtle: light-dark(#6e6e73, #98989d);
++    --cr-link-color: var(--mac-accent);
++    --cr-separator-color: var(--browser-hairline);
++    --cr-hover-background-color: light-dark(rgba(0, 0, 0, .05), rgba(255, 255, 255, .07));
++    --iron-icon-fill-color: var(--cr-secondary-text-color);
++  }
++}
++
++@media (prefers-color-scheme: dark) {
++  html:not([gallium-stock-style]) {
++    --mac-pop-up-chevron: var(--mac-pop-up-chevron-dark);
++    --mac-switch-on: var(--mac-switch-on-dark, none);
++    --mac-switch-off: var(--mac-switch-off-dark, none);
++    --mac-switch-disabled-on: var(--mac-switch-disabled-on-dark, none);
++    --mac-switch-disabled-off: var(--mac-switch-disabled-off-dark, none);
+   }
+ }
+--- a/ui/webui/resources/cr_elements/cr_slider/cr_slider.css
++++ b/ui/webui/resources/cr_elements/cr_slider/cr_slider.css
+@@ -253,3 +253,29 @@
+ :host([disabled_]):host-context([webui-refresh-2026]) #knob {
+   border: none;
+ }
++
++:host-context(html[mac-settings]) {
++  --cr-slider-active-color: var(--mac-accent);
++  --cr-slider-container-color: light-dark(rgba(0, 0, 0, .14), rgba(255, 255, 255, .18));
++  --cr-slider-knob-color-rgb: 255, 255, 255;
++  height: 24px;
++}
++
++:host-context(html[mac-settings]) #container,
++:host-context(html[mac-settings]) #bar {
++  border-radius: 999px;
++  height: 4px;
++}
++
++:host-context(html[mac-settings]) #knob {
++  background-color: #fff;
++  border: .5px solid rgba(0, 0, 0, .14);
++  border-radius: 999px;
++  box-shadow: 0 1px 3px rgba(0, 0, 0, .24);
++  height: 14px;
++  width: 14px;
++}
++
++:host-context(html[mac-settings]) #ink {
++  display: none;
++}
+--- a/ui/webui/resources/cr_elements/cr_toggle/cr_toggle.css
++++ b/ui/webui/resources/cr_elements/cr_toggle/cr_toggle.css
+@@ -208,3 +208,36 @@
+   right: 50%;
+   transform: translate(50%, -50%);
+ }
++
++:host-context(html[mac-switch-art]) {
++  background-position: center;
++  background-repeat: no-repeat;
++  background-size: contain;
++  background-image: var(--mac-switch-off);
++  height: 15px;
++  width: 26px;
++}
++
++:host-context(html[mac-switch-art]):host([checked]) {
++  background-image: var(--mac-switch-on);
++}
++
++:host-context(html[mac-switch-art]):host([disabled]) {
++  background-image: var(--mac-switch-disabled-off);
++}
++
++:host-context(html[mac-switch-art]):host([disabled][checked]) {
++  background-image: var(--mac-switch-disabled-on);
++}
++
++:host-context(html[mac-switch-art]) #bar,
++:host-context(html[mac-switch-art]) #knob,
++:host-context(html[mac-switch-art]) #ink {
++  display: none;
++}
++
++:host-context(html[mac-switch-art]):host(:focus-visible) {
++  border-radius: 999px;
++  outline: 2.5px solid var(--mac-focus);
++  outline-offset: 2px;
++}
+--- a/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.css
++++ b/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.css
+@@ -160,3 +160,17 @@ picture {
+     padding-inline: 12px;
+   }
+ }
++
++:host-context(html[mac-settings]) {
++  --cr-toolbar-height: 52px;
++  background-color: light-dark(#f6f6f6, #2a2a2c);
++  border-block-end: 1px solid var(--browser-hairline);
++}
++
++:host-context(html[mac-settings]) h1 {
++  color: light-dark(#1d1d1f, #f5f5f7);
++  font-family: var(--cr-default-font-family);
++  font-size: 15px;
++  font-weight: 600;
++  letter-spacing: -.015em;
++}
+--- a/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar_search_field.css
++++ b/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar_search_field.css
+@@ -283,3 +283,25 @@ input[type='search']::-webkit-search-can
+     font-weight: 400;
+   }
+ }
++
++:host-context(html[mac-settings]):host(:not([narrow])) {
++  --cr-toolbar-search-field-background: light-dark(rgba(0, 0, 0, .05), rgba(255, 255, 255, .08));
++  --cr-toolbar-search-field-border-radius: 999px;
++  --cr-toolbar-search-field-icon-color: var(--cr-secondary-text-color);
++  --cr-toolbar-search-field-input-caret-color: var(--mac-accent);
++  --cr-toolbar-search-field-input-text-color: var(--cr-primary-text-color);
++  --cr-toolbar-search-field-prompt-color: var(--cr-secondary-text-color);
++  border: 1px solid light-dark(rgba(0, 0, 0, .06), rgba(255, 255, 255, .1));
++  height: 28px;
++  max-width: 280px;
++}
++
++:host-context(html[mac-settings]):host([search-focused_]:not([narrow])) {
++  background-color: light-dark(#fff, #1e1e1e);
++  outline: 2.5px solid var(--mac-focus);
++  outline-offset: 0;
++}
++
++:host-context(html[mac-settings]) input {
++  color: var(--cr-primary-text-color);
++}
+--- a/ui/webui/resources/cr_elements/md_select_lit.css
++++ b/ui/webui/resources/cr_elements/md_select_lit.css
+@@ -76,3 +76,25 @@
+ :host-context([dir=rtl]) .md-select {
+   background-position-x: var(--md-select-side-padding);
+ }
++
++:host-context(html[mac-settings]) .md-select {
++  background-color: light-dark(#fff, #3a3a3c);
++  background-image: var(--mac-pop-up-chevron);
++  background-position: right 3px center;
++  background-repeat: no-repeat;
++  background-size: 18px 18px;
++  border: .5px solid light-dark(rgba(0, 0, 0, .14), rgba(255, 255, 255, .18));
++  border-radius: 6px;
++  box-shadow: 0 .5px 1px rgba(0, 0, 0, .08);
++  font-family: var(--cr-default-font-family);
++  font-size: 13px;
++  height: 24px;
++  min-height: 24px;
++  padding-inline-end: 26px;
++  padding-inline-start: 8px;
++}
++
++:host-context(html[mac-settings]) .md-select:focus {
++  outline: 2.5px solid var(--mac-focus);
++  outline-offset: 0;
++}
+--- a/chrome/browser/resources/extensions/sidebar.css
++++ b/chrome/browser/resources/extensions/sidebar.css
+@@ -75,3 +75,42 @@
+   hyphens: auto;
+ }
+ 
++:host-context(html[mac-settings]) {
++  background-color: var(--mac-sidebar);
++  border-inline-end: 1px solid var(--browser-hairline);
++  box-sizing: border-box;
++  color: var(--cr-primary-text-color);
++  padding: 8px;
++  width: 220px;
++}
++
++:host-context(html[mac-settings]) #sectionMenu {
++  padding-top: 0;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item {
++  --cr-nav-menu-item-color: var(--cr-primary-text-color);
++  --cr-nav-menu-item-icon-color: var(--cr-secondary-text-color);
++  --cr-nav-menu-item-background-color-hover: light-dark(rgba(0, 0, 0, .05), rgba(255, 255, 255, .07));
++  --cr-nav-menu-item-background-color-selected: var(--mac-selection);
++  --cr-nav-menu-item-color-selected: #fff;
++  --cr-nav-menu-item-icon-color-selected: #fff;
++  border-radius: 7px;
++  color: var(--cr-primary-text-color);
++  font-size: 13px;
++  font-weight: 500;
++  height: 30px;
++  margin-inline: 0;
++  min-height: 30px;
++  padding: 4px 10px;
++}
++
++:host-context(html[mac-settings]) .cr-nav-menu-item[selected] {
++  background: var(--mac-selection);
++  color: #fff;
++}
++
++:host-context(html[mac-settings]) cr-ripple {
++  display: none;
++}
++

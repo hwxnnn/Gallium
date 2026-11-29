@@ -1,0 +1,387 @@
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -566,43 +566,32 @@ ntp-lens-upload-dialog {
+   box-sizing: border-box;
+   display: flex;
+   flex-direction: column;
++  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+   height: 100%;
+-  justify-content: safe center;
+-  min-width: fit-content; /* Prevents OneGoogleBar cutoff at 500% zoom. */
++  justify-content: start;
++  min-width: 0;
+   overflow: auto;
+-  padding-top: var(--ntp-one-google-bar-height);
++  padding-block: clamp(36px, 9vh, 88px) 64px;
++  padding-inline: clamp(18px, 5vw, 48px);
+   position: relative;
+   z-index: 1;
+ }
+ 
+ :host(:not([show-background-image_])) #rhsContent {
+-  /* The body has the page's background color, which can differ from the
+-   * theme's, like the gray of Safari's start page in the Safari layout. */
+-  background-color: transparent;
++  background: radial-gradient(ellipse at 38% 0%,
++      rgb(118 145 198 / 12%), transparent 62%);
+ }
+ 
+-#shortcutsHeading {
+-  color: var(--most-visited-text-color,
+-              var(--color-new-tab-page-most-visited-foreground));
+-  font-size: 20px;
+-  font-weight: 650;
+-  letter-spacing: -.02em;
+-  margin: 0 0 16px;
+-  text-shadow: var(--ntp-theme-text-shadow);
+-}
+-
+-:host([page-content-hidden_]) #shortcutsHeading {
+-  display: none;
++#mostVisited {
++  width: min(100%, 760px);
+ }
+ 
+-@supports (color: light-dark(white, black)) {
+-  #rhsContent {
+-    justify-content: start;
+-    padding-block-start: clamp(44px, 13vh, 140px);
+-  }
+-
+-  cr-most-visited {
+-    --most-visited-icon-size: 54px;
+-    --most-visited-tile-size: 102px;
+-  }
++#shortcutsHeading {
++  color: var(--most-visited-text-color);
++  font-size: clamp(22px, 3vw, 30px);
++  font-weight: 680;
++  letter-spacing: -.025em;
++  line-height: 1.15;
++  margin: 0;
++  text-shadow: var(--ntp-theme-text-shadow);
+ }
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -3,21 +3,21 @@
+     <div id="rhsContent" @scroll="${this.onRhsContentScroll_}">
+       ${this.lazyRender_ ? html`
+         ${this.shortcutsEnabled_ ? html`
+-          <h1 id="shortcutsHeading">$i18n{shortcutsHeading}</h1>
+-          <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+-              single-row reflow-on-overflow
+-              ?expandable-tiles-enabled="${this.ntpNextFeaturesEnabled_}"
++          <cr-most-visited id="mostVisited" start-page
++              .theme="${this.theme_?.mostVisited || null}"
++              single-row reflow-on-overflow expandable-tiles-enabled
+               max-tiles-in-collapsed-state="${this.maxTilesInCollapsedState_}"
+               max-shortcuts-in-expanded-state="${this.maxShortcutsInExpandedState_}"
+               max-most-visited-tiles-in-expanded-state="${this.maxMostVisitedTilesInExpandedState_}"
+               max-enterprise-shortcuts="${this.maxEnterpriseShortcuts_}"
+               ?shortcuts-reorder-enabled="${this.shortcutsReorderEnabled_}"
+               .containerWidth="${this.rhsWidth_}">
++            <h1 id="shortcutsHeading" slot="heading">$i18n{shortcutsHeading}</h1>
+           </cr-most-visited>
+         ` : ''}
+       ${!this.isFooterVisible_ ? html`
+           ${this.showCustomizeButton_ ? html`
+-            <ntp-customize-buttons id="customizeButtons"
++            <ntp-customize-buttons id="customizeButtons" start-page
+                 ?modules-shown-to-user="${this.modulesShownToUser}"
+                 ?show-background-image="${this.showBackgroundImage_}"
+                 ?show-customize="${this.showCustomize_}"
+@@ -26,7 +26,7 @@
+                 ?show-wallpaper-search-button="${this.showWallpaperSearchButton_}"
+                 ?wallpaper-search-button-animation-enabled="${this.wallpaperSearchButtonAnimationEnabled_}"
+                 @customize-click="${this.onCustomizeClick_}"
+-                @wallpaper-search-click="${this.onWallpaperSearchClick_}" show-shadow>
++                @wallpaper-search-click="${this.onWallpaperSearchClick_}">
+             </ntp-customize-buttons>
+           ` : ''}
+         ` : ''}
+--- a/chrome/browser/resources/new_tab_shared/customize_buttons/customize_buttons.css
++++ b/chrome/browser/resources/new_tab_shared/customize_buttons/customize_buttons.css
+@@ -195,3 +195,19 @@ while the icon has a color rule of it's
+     --iron-icon-height: 14px;
+   }
+ }
++
++:host([start-page]) #customizeButton {
++  --cr-button-background-color: color-mix(in srgb, Canvas 86%, transparent);
++  --cr-button-text-color: CanvasText;
++  --cr-hover-background-color: color-mix(in srgb, CanvasText 9%, transparent);
++  backdrop-filter: blur(18px);
++  border: 1px solid color-mix(in srgb, CanvasText 13%, transparent);
++  border-radius: 10px;
++  font: 500 12px -apple-system, BlinkMacSystemFont, sans-serif;
++  max-inline-size: calc(100vw - 32px);
++  padding-inline: 10px;
++}
++
++:host([start-page]) #customizeButton[aria-pressed='true'] {
++  --cr-button-background-color: color-mix(in srgb, Canvas 78%, CanvasText);
++}
+--- a/ui/webui/resources/cr_components/most_visited/most_visited.css
++++ b/ui/webui/resources/cr_components/most_visited/most_visited.css
+@@ -474,3 +474,177 @@ cr-toast-manager {
+     font-weight: 500;
+   }
+ }
++
++:host([start-page]) {
++  --start-page-outline: color-mix(in srgb, CanvasText 13%, transparent);
++  --start-page-icon-surface: color-mix(in srgb, Canvas 90%, transparent);
++  --start-page-action: light-dark(#304d78, #c4d5f2);
++  --tile-size: 86px;
++  --tile-hover-color: transparent;
++}
++
++:host([start-page]) #tileExpansion {
++  align-items: baseline;
++  column-gap: 12px;
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: space-between;
++  grid-column: 1 / -1;
++  margin-block-end: 8px;
++  order: -1;
++  row-gap: 8px;
++}
++
++:host([start-page]) #tileExpansion :is(#showMore, #showLess) {
++  border: 1px solid var(--start-page-outline);
++  border-radius: 8px;
++  color: var(--start-page-action);
++  display: inline-flex;
++  flex-direction: row;
++  height: auto;
++  min-height: 28px;
++  padding-inline: 10px;
++  width: auto;
++}
++
++:host([start-page]) #tileExpansion :is(#showMore, #showLess):hover {
++  background-color: color-mix(in srgb, CanvasText 7%, transparent);
++}
++
++:host([start-page]) #tileExpansion .tile-icon {
++  display: none;
++}
++
++:host([start-page]) #tileExpansion .tile-title {
++  color: inherit;
++  font-size: 12px;
++  font-weight: 550;
++  height: auto;
++  line-height: 1.25;
++  margin: 0;
++  max-width: none;
++  padding: 0;
++}
++
++:host([start-page]) #container {
++  align-content: start;
++  box-sizing: border-box;
++  display: grid;
++  gap: 12px clamp(12px, 2vw, 24px);
++  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--tile-size)), 1fr));
++  height: auto;
++  justify-items: start;
++  margin: 0;
++  overflow: visible;
++  width: 100%;
++}
++
++:host([start-page][reordering_]) #container {
++  min-block-size: var(--start-page-drag-height, 0);
++}
++
++:host([start-page]) :is(.tile, #addShortcut) {
++  height: 110px;
++  max-width: 100%;
++  transition: top 180ms ease-out, left 180ms ease-out, opacity 160ms ease-out;
++}
++
++:host([start-page]) .tile.dragging {
++  transition: none;
++}
++
++:host([start-page]) :is(.tile, #addShortcut) .tile-icon {
++  background-color: var(--start-page-icon-surface);
++  border: 1px solid var(--start-page-outline);
++  border-radius: 22px;
++  box-shadow: 0 2px 4px rgb(18 32 55 / 8%);
++  box-sizing: border-box;
++  height: 70px;
++  margin: 2px 0 0;
++  max-width: 100%;
++  pointer-events: none;
++  transition: background-color 140ms ease-out, scale 140ms ease-out;
++  width: 70px;
++}
++
++:host([start-page]) #addShortcut .tile-icon {
++  background-color: transparent;
++  border-style: dashed;
++  box-shadow: none;
++}
++
++:host([start-page]) #addShortcutIcon {
++  background-color: var(--start-page-action);
++}
++
++:host([start-page]:not([reordering_])) :is(.tile, #addShortcut):hover .tile-icon {
++  background-color: color-mix(in srgb, Canvas 85%, #7899d2);
++}
++
++:host([start-page]:not([reordering_])) :is(.tile, #addShortcut):active .tile-icon {
++  scale: .94;
++}
++
++:host([start-page]) .tile-icon img {
++  border-radius: 9px;
++  height: 36px;
++  width: 36px;
++}
++
++:host([start-page]) .tile-title {
++  box-sizing: border-box;
++  font-size: 11px;
++  height: auto;
++  line-height: 14px;
++  margin-top: 7px;
++  max-width: 100%;
++  padding: 0 2px;
++}
++
++:host([start-page]) .tile-title span {
++  -webkit-box-orient: vertical;
++  -webkit-line-clamp: 2;
++  display: -webkit-box;
++  overflow-wrap: anywhere;
++  white-space: normal;
++}
++
++:host([start-page]) .managed-tile-icon {
++  inset-inline-start: auto;
++  inset-inline-end: 4px;
++  pointer-events: auto;
++  top: 50px;
++}
++
++:host([start-page]) .tile cr-icon-button {
++  --cr-icon-button-fill-color: CanvasText;
++  --cr-icon-button-size: 24px;
++  background: var(--start-page-icon-surface);
++  border: 1px solid var(--start-page-outline);
++  border-radius: 50%;
++  pointer-events: none;
++  z-index: 1;
++}
++
++:host([start-page]) .tile:is(:hover, :focus-within, .force-hover) cr-icon-button {
++  pointer-events: auto;
++}
++
++@starting-style {
++  :host([start-page][visible_]) #container,
++  :host([start-page]) :is(.tile, #addShortcut) {
++    opacity: 0;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  :host([start-page]) #container,
++  :host([start-page]) :is(.tile, #addShortcut),
++  :host([start-page]) :is(.tile, #addShortcut) .tile-icon {
++    transition: none;
++  }
++
++  :host([start-page]) :is(.tile, #addShortcut):active .tile-icon {
++    scale: none;
++  }
++}
+--- a/ui/webui/resources/cr_components/most_visited/most_visited.html.ts
++++ b/ui/webui/resources/cr_components/most_visited/most_visited.html.ts
+@@ -79,8 +79,11 @@ export function getHtml(this: MostVisite
+       <span>${this.i18n('addLinkTitle')}</span>
+     </div>
+   </cr-button>
+-  <div>
+-    <cr-button id="showMore" tabindex="0" @click="${this.onShowMoreClick_}"
++  <div id="tileExpansion">
++    <slot name="heading"></slot>
++    <cr-button id="showMore" tabindex="0"
++        aria-controls="container" aria-expanded="false"
++        @click="${this.onShowMoreClick_}"
+         ?hidden="${!this.showShowMore_}" ?disabled="${this.inReorderMode_}"
+         @keydown="${this.onShowMoreKeydown_}"
+         aria-label="${this.i18n('showMore')}" title="${this.i18n('showMore')}"
+@@ -92,7 +95,9 @@ export function getHtml(this: MostVisite
+         <span>${this.i18n('showMore')}</span>
+       </div>
+     </cr-button>
+-    <cr-button id="showLess" tabindex="0" @click="${this.onShowLessClick_}"
++    <cr-button id="showLess" tabindex="0"
++        aria-controls="container" aria-expanded="true"
++        @click="${this.onShowLessClick_}"
+         ?hidden="${!this.showShowLess_}" ?disabled="${this.inReorderMode_}"
+         @keydown="${this.onShowLessKeydown_}"
+         aria-label="${this.i18n('showLess')}" title="${this.i18n('showLess')}"
+--- a/ui/webui/resources/cr_components/most_visited/most_visited.ts
++++ b/ui/webui/resources/cr_components/most_visited/most_visited.ts
+@@ -101,6 +101,7 @@ export class MostVisitedElement extends
+   static override get properties() {
+     return {
+       theme: {type: Object},
++      startPage: {type: Boolean, reflect: true, attribute: 'start-page'},
+       /**
+        * If true, disables editing/removing shortcuts, hides action buttons and
+        * the add shortcut button, and prevents tile dragging.
+@@ -210,6 +211,7 @@ export class MostVisitedElement extends
+   }
+ 
+   accessor theme: MostVisitedTheme|null = null;
++  accessor startPage: boolean = false;
+   accessor nonEditable: boolean = false;
+   accessor hideTitle: boolean = false;
+   accessor reflowOnOverflow: boolean = false;
+@@ -514,12 +516,14 @@ export class MostVisitedElement extends
+ 
+   private computeShowShowMore_(): boolean {
+     return this.expandableTilesEnabled && !this.showAll_ && this.tiles_ &&
+-        this.tiles_.length >= this.maxTilesInCollapsedState;
++        (this.startPage ? this.tiles_.length > this.maxTilesInCollapsedState :
++                          this.tiles_.length >= this.maxTilesInCollapsedState);
+   }
+ 
+   private computeShowShowLess_(): boolean {
+     return this.expandableTilesEnabled && this.showAll_ && this.tiles_ &&
+-        this.tiles_.length >= this.maxTilesInCollapsedState;
++        (this.startPage ? this.tiles_.length > this.maxTilesInCollapsedState :
++                          this.tiles_.length >= this.maxTilesInCollapsedState);
+   }
+ 
+   protected async onShowMoreClick_() {
+@@ -752,15 +756,19 @@ export class MostVisitedElement extends
+     if (this.showAdd_) {
+       visibleElements.push(this.$.addShortcut);
+     }
+-    if (this.showShowMore_) {
++    if (!this.startPage && this.showShowMore_) {
+       visibleElements.push(this.$.showMore);
+     }
+-    if (this.showShowLess_) {
++    if (!this.startPage && this.showShowLess_) {
+       visibleElements.push(this.$.showLess);
+     }
+ 
+     // Get all the rects first before setting the absolute positions.
+     const allRects = visibleElements.map(t => t.getBoundingClientRect());
++    if (this.startPage) {
++      this.$.container.style.setProperty(
++          '--start-page-drag-height', `${this.$.container.offsetHeight}px`);
++    }
+     this.tileRects_ = allRects.slice(0, numTiles);
+ 
+     visibleElements.forEach((el, i) => {
