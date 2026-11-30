@@ -405,3 +405,4 @@ gallium/ui/safari-webui-native.patch
 gallium/ui/safari-main-menu.patch
 gallium/ui/safari-parity-fixes.patch
 gallium/ui/safari-motion-fixes.patch
+gallium/ui/safari-downloads.patch

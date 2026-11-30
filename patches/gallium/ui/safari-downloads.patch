@@ -1,0 +1,2130 @@
+Index: src/chrome/browser/ui/cocoa/gallium/browser_toolbar.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/browser_toolbar.mm
++++ src/chrome/browser/ui/cocoa/gallium/browser_toolbar.mm
+@@ -104,62 +104,57 @@ NSImage* SizedExtensionImage(NSImage* _N
+   return img;
+ }
+ 
+-// Renders Safari's circular progress ring around a downward arrow directly into
+-// an NSImage so the Downloads toolbar item stays a native bordered NSToolbarItem
+-// inside macOS 26/27 Liquid Glass platters.
++// While anything downloads, Safari's Downloads button swaps its circled arrow
++// for a bare arrow over a progress capsule. Measured from Safari's 2x
++// captures: the arrow is arrow.down at 13pt (9.5x12pt of ink) with its top
++// 9.25pt above the button's center line, and the capsule is 22x6pt, 8.75pt
++// below that line, filled with the accent color over a gray track. The image
++// is 24x30pt so AppKit centers it on the same line as the idle symbol.
+ NSImage* DownloadsProgressImage(double progress) {
+   if (progress < 0.0) {
+     return ToolbarSymbol(@"arrow.down.circle", @"Downloads");
+   }
+-  const double clamped = std::clamp(progress, 0.03, 1.0);
+-  const NSSize size = NSMakeSize(19.0, 19.0);
+-  return [NSImage
++  const NSSize size = NSMakeSize(24.0, 30.0);
++  const double fraction = std::clamp(progress, 0.0, 1.0);
++  NSImage* const image = [NSImage
+        imageWithSize:size
+-             flipped:NO
+-      drawingHandler:^BOOL(NSRect dstRect) {
+-        const NSPoint center = NSMakePoint(NSMidX(dstRect), NSMidY(dstRect));
+-        const CGFloat radius = 8.0;
+-
+-        // Track circle
+-        NSBezierPath* track = [NSBezierPath bezierPath];
+-        [track appendBezierPathWithArcWithCenter:center
+-                                          radius:radius
+-                                      startAngle:0.0
+-                                        endAngle:360.0];
+-        track.lineWidth = 1.65;
+-        [[[NSColor labelColor] colorWithAlphaComponent:0.18] setStroke];
+-        [track stroke];
+-
+-        // Determinate clockwise progress arc from 12 o'clock (90 deg).
+-        NSBezierPath* arc = [NSBezierPath bezierPath];
+-        [arc appendBezierPathWithArcWithCenter:center
+-                                        radius:radius
+-                                    startAngle:90.0
+-                                      endAngle:90.0 - 360.0 * clamped
+-                                     clockwise:YES];
+-        arc.lineWidth = 1.8;
+-        arc.lineCapStyle = NSLineCapStyleRound;
+-        [[NSColor controlAccentColor] setStroke];
+-        [arc stroke];
+-
+-        // Center downward arrow
+-        NSImage* arrow = [NSImage imageWithSystemSymbolName:@"arrow.down"
+-                                   accessibilityDescription:@"Downloads"];
+-        NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration
+-            configurationWithPointSize:8.5
+-                                weight:NSFontWeightBold
+-                                 scale:NSImageSymbolScaleMedium];
+-        cfg = [cfg configurationByApplyingConfiguration:
+-                       [NSImageSymbolConfiguration
+-                           configurationWithHierarchicalColor:
+-                               [NSColor controlAccentColor]]];
+-        arrow = [arrow imageWithSymbolConfiguration:cfg];
+-        const NSSize asz = arrow.size;
+-        [arrow drawInRect:NSMakeRect(center.x - asz.width / 2.0,
+-                                     center.y - asz.height / 2.0, asz.width,
+-                                     asz.height)];
++             flipped:YES
++      drawingHandler:^BOOL(NSRect bounds) {
++        NSImage* arrow = [[NSImage imageWithSystemSymbolName:@"arrow.down"
++                                    accessibilityDescription:nil]
++            imageWithSymbolConfiguration:
++                [NSImageSymbolConfiguration
++                    configurationWithPointSize:13.0
++                                        weight:NSFontWeightRegular
++                                         scale:NSImageSymbolScaleMedium]];
++        const NSSize arrowSize = arrow.size;
++        const NSRect arrowRect =
++            NSMakeRect((size.width - arrowSize.width) / 2.0,
++                       5.75 - (arrowSize.height - 12.0) / 2.0,
++                       arrowSize.width, arrowSize.height);
++        [arrow drawInRect:arrowRect];
++        [NSColor.labelColor set];
++        NSRectFillUsingOperation(arrowRect, NSCompositingOperationSourceAtop);
++
++        const NSRect track = NSMakeRect(1.25, 23.75, 22.0, 6.0);
++        NSBezierPath* const trackPath =
++            [NSBezierPath bezierPathWithRoundedRect:track xRadius:3.0 yRadius:3.0];
++        [[NSColor.labelColor colorWithAlphaComponent:0.12] setFill];
++        [trackPath fill];
++        if (fraction > 0.0) {
++          // The fill keeps the capsule's rounded ends even when it is short.
++          const NSRect fill = NSMakeRect(
++              NSMinX(track), NSMinY(track),
++              std::max(NSHeight(track), NSWidth(track) * fraction),
++              NSHeight(track));
++          [NSColor.controlAccentColor setFill];
++          [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:3.0 yRadius:3.0]
++              fill];
++        }
+         return YES;
+       }];
++  image.accessibilityDescription = @"Downloads";
++  return image;
+ }
+ 
+ BOOL ViewMatchesTooltip(NSView* view, NSString* tooltip) {
+@@ -602,8 +597,6 @@ API_AVAILABLE(macos(26.0))
+   NSColor* _toolbarColor;
+   BOOL _downloadsVisible;
+   double _downloadsProgress;
+-  BOOL _compactDownloadsAutoInserted;
+-  BOOL _separateDownloadsAutoInserted;
+   BOOL _extensionsAutoInserted;
+ 
+   id _toolbarEventMonitor;
+@@ -1236,22 +1229,23 @@ API_AVAILABLE(macos(26.0))
+          fromToolbar:toolbar];
+   }
+ 
+-  const BOOL isSeparate = (toolbar == _separateToolbar);
+-  BOOL* const downloadsAutoPtr =
+-      isSeparate ? &_separateDownloadsAutoInserted
+-                 : &_compactDownloadsAutoInserted;
+-  if (_downloadsVisible) {
+-    *downloadsAutoPtr = YES;
+-    [self ensureItem:kGalliumDownloadsToolbarItemIdentifier
+-           inToolbar:toolbar
+-              before:@[
+-                kGalliumShareToolbarItemIdentifier,
+-                kGalliumNewTabToolbarItemIdentifier,
+-              ]];
+-  } else if (*downloadsAutoPtr) {
+-    *downloadsAutoPtr = NO;
+-    [self removeItem:kGalliumDownloadsToolbarItemIdentifier
+-         fromToolbar:toolbar];
++  // Safari shows its Downloads button while its downloads list has anything
++  // in it. The item stays in every toolbar, since AppKit copies insertions
++  // and removals between windows, and each window hides it instead.
++  [self ensureItem:kGalliumDownloadsToolbarItemIdentifier
++         inToolbar:toolbar
++            before:@[
++              kGalliumShareToolbarItemIdentifier,
++              kGalliumNewTabToolbarItemIdentifier,
++            ]];
++  if (@available(macOS 15, *)) {
++    for (NSToolbarItem* item in toolbar.items) {
++      if ([item.itemIdentifier
++              isEqualToString:kGalliumDownloadsToolbarItemIdentifier] &&
++          item.hidden == _downloadsVisible) {
++        item.hidden = !_downloadsVisible;
++      }
++    }
+   }
+ 
+   if (_privateBrowsing) {
+Index: src/chrome/browser/ui/cocoa/gallium/downloads_popover.h
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/downloads_popover.h
++++ src/chrome/browser/ui/cocoa/gallium/downloads_popover.h
+@@ -9,18 +9,36 @@
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
+-// Snapshot of one Chromium download item rendered inside GalliumDownloadsPopover.
++typedef NS_ENUM(NSInteger, GalliumDownloadState) {
++  GalliumDownloadStateInProgress,
++  // Paused, or interrupted in a way that can resume. Safari calls this
++  // "stopped" and offers its reload button.
++  GalliumDownloadStateStopped,
++  GalliumDownloadStateComplete,
++  GalliumDownloadStateFailed,
++};
++
++// Snapshot of one Chromium download, rendered as a row of
++// GalliumDownloadsPopover. The popover formats the status line from these
++// values the way Safari does.
+ @interface GalliumDownloadEntry : NSObject
+ 
+ @property(nonatomic, copy) NSString* identifier;
+ @property(nonatomic, copy) NSString* filename;
+-@property(nonatomic, copy) NSString* statusText;
+-// Progress in [0.0, 1.0], or < 0.0 when indeterminate.
+-@property(nonatomic) double progress;
+-@property(nonatomic) BOOL inProgress;
+-@property(nonatomic) BOOL completed;
+-@property(nonatomic) BOOL failed;
+-@property(nonatomic) BOOL canShowInFinder;
++@property(nonatomic) GalliumDownloadState state;
++@property(nonatomic) int64_t receivedBytes;
++// Negative when the server didn't send a size.
++@property(nonatomic) int64_t totalBytes;
++@property(nonatomic) int64_t bytesPerSecond;
++// Negative when unknown.
++@property(nonatomic) NSTimeInterval timeRemaining;
++// True while the download hasn't received anything yet.
++@property(nonatomic) BOOL preparing;
++// Why a failed download failed, shown as its status.
++@property(nonatomic, copy, nullable) NSString* failureDescription;
++// Where the file is, or will be, on disk.
++@property(nonatomic, copy, nullable) NSURL* fileURL;
++@property(nonatomic, copy, nullable) NSURL* sourceURL;
+ @property(nonatomic, strong, nullable) NSImage* icon;
+ 
+ @end
+@@ -30,15 +48,15 @@ NS_ASSUME_NONNULL_BEGIN
+ - (void)downloadsPopover:(id)popover openEntry:(GalliumDownloadEntry*)entry;
+ - (void)downloadsPopover:(id)popover
+        showInFinderEntry:(GalliumDownloadEntry*)entry;
++- (void)downloadsPopover:(id)popover stopEntry:(GalliumDownloadEntry*)entry;
++- (void)downloadsPopover:(id)popover resumeEntry:(GalliumDownloadEntry*)entry;
+ - (void)downloadsPopover:(id)popover
+-      cancelOrRetryEntry:(GalliumDownloadEntry*)entry;
+-- (void)downloadsPopoverClearAll:(id)popover;
+-- (void)downloadsPopoverShowAll:(id)popover;
++           removeEntries:(NSArray<GalliumDownloadEntry*>*)entries;
+ 
+ @end
+ 
+-// Native Safari-style Downloads popover anchored under the Downloads toolbar
+-// item.
++// Safari's Downloads popover: a "Downloads" title with a Clear button over a
++// list of downloads, anchored under the Downloads toolbar button.
+ @interface GalliumDownloadsPopover : NSObject
+ 
+ - (instancetype)initWithDelegate:(id<GalliumDownloadsPopoverDelegate>)delegate
+@@ -47,10 +65,12 @@ NS_ASSUME_NONNULL_BEGIN
+ 
+ @property(nonatomic, readonly, getter=isShown) BOOL shown;
+ 
++// Newest first, like Safari's list.
+ - (void)updateEntries:(NSArray<GalliumDownloadEntry*>*)entries;
+-- (void)showRelativeToView:(NSView*)anchorView;
+-- (void)showRelativeToToolbarItem:(nullable NSToolbarItem*)item
+-                     fallbackView:(nullable NSView*)anchorView;
++// Opens the popover under `item`, or under `anchorView` when the item has no
++// view in this window. Closes it when it's already open.
++- (void)toggleRelativeToToolbarItem:(nullable NSToolbarItem*)item
++                       fallbackView:(nullable NSView*)anchorView;
+ - (void)close;
+ 
+ @end
+Index: src/chrome/browser/ui/cocoa/gallium/downloads_popover.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/downloads_popover.mm
++++ src/chrome/browser/ui/cocoa/gallium/downloads_popover.mm
+@@ -4,216 +4,257 @@
+ 
+ #import "chrome/browser/ui/cocoa/gallium/downloads_popover.h"
+ 
+-#import <QuartzCore/QuartzCore.h>
++#include <algorithm>
+ 
++// Geometry below is measured from Safari 27's Downloads popover through its
++// accessibility tree (frames in points) and 2x window captures.
+ namespace {
+ 
+-constexpr CGFloat kPopoverWidth = 340.0;
+-constexpr CGFloat kHeaderHeight = 40.0;
+-constexpr CGFloat kRowHeight = 58.0;
+-constexpr CGFloat kMaxListHeight = 348.0;
+-constexpr CGFloat kEmptyHeight = 88.0;
+-constexpr CGFloat kHorizontalPad = 14.0;
+-
+-NSButton* MakeHeaderPillButton(NSString* title, id target, SEL action) {
+-  NSButton* btn = [NSButton buttonWithTitle:title target:target action:action];
+-  btn.bezelStyle = NSBezelStyleAccessoryBarAction;
+-  btn.controlSize = NSControlSizeSmall;
+-  btn.focusRingType = NSFocusRingTypeNone;
+-  btn.refusesFirstResponder = YES;
+-  btn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+-  return btn;
+-}
+-
+-NSButton* MakeHeaderButton(NSString* title, id target, SEL action) {
+-  NSButton* btn = [NSButton buttonWithTitle:title target:target action:action];
+-  btn.bordered = NO;
+-  btn.focusRingType = NSFocusRingTypeNone;
+-  btn.refusesFirstResponder = YES;
+-  btn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+-  btn.contentTintColor = [NSColor secondaryLabelColor];
+-  return btn;
++// The popover's content is 320pt wide with one finished download (its window
++// frame is 346pt: NSPopover adds 13pt on each side), and grows to fit its
++// rows' text up to 600pt.
++constexpr CGFloat kMinContentWidth = 320.0;
++constexpr CGFloat kMaxContentWidth = 600.0;
++// "Downloads" and Clear sit in a 36pt header above the list.
++constexpr CGFloat kHeaderHeight = 36.0;
++// Clear is a one-segment control 8pt from the top and trailing edges.
++constexpr CGFloat kClearTop = 8.0;
++constexpr CGFloat kClearTrailing = 8.0;
++// Rows are 53pt apart: 51pt cells plus the table's 2pt intercell spacing. The
++// inset table pads the list by 10pt above and below.
++constexpr CGFloat kRowHeight = 51.0;
++constexpr CGFloat kRowPitch = 53.0;
++constexpr CGFloat kListVerticalPadding = 10.0;
++// The popover keeps this far from the bottom of the screen; past that the
++// list scrolls.
++constexpr CGFloat kScreenBottomMargin = 26.0;
++
++// Inside a row's 51pt-tall cell (the inset table insets cells 16pt from the
++// table's edges): a 32pt icon at (12, 9.5) and text 50pt in.
++constexpr CGFloat kIconX = 12.0;
++constexpr CGFloat kIconY = 9.5;
++constexpr CGFloat kIconSize = 32.0;
++constexpr CGFloat kTextX = 50.0;
++// The buttons are AppKit's freestanding stop, refresh and reveal templates
++// drawn at 16.5pt (a 14.5pt circle). Show in Finder is centered 28.5pt from
++// the cell's trailing edge and 0.25pt above its middle, stop or reload 23pt
++// before it, and text ends 14.5pt before the first button's center.
++constexpr CGFloat kButtonImageSize = 16.5;
++// Each button is a 20pt square around its image.
++constexpr CGFloat kButtonSize = 20.0;
++constexpr CGFloat kFinderCenterTrailing = 28.5;
++constexpr CGFloat kButtonCenterY = 25.25;
++constexpr CGFloat kButtonSpacing = 23.0;
++constexpr CGFloat kTextEndToButtonCenter = 14.5;
++// Finished rows: name at y 10, status at y 27.
++constexpr CGFloat kNameYIdle = 10.0;
++constexpr CGFloat kStatusYIdle = 27.0;
++// Rows with a progress bar: name at y 4, the bar at y 21 (12pt, 2pt inside the
++// text on either side), status at y 33.
++constexpr CGFloat kNameYProgress = 4.0;
++constexpr CGFloat kProgressY = 21.0;
++constexpr CGFloat kProgressHeight = 12.0;
++constexpr CGFloat kProgressInset = 2.0;
++constexpr CGFloat kStatusYProgress = 33.0;
++constexpr CGFloat kNameHeight = 16.0;
++constexpr CGFloat kStatusHeight = 14.0;
++// Cells are inset 16pt from each side of the table, which spans the content.
++constexpr CGFloat kCellInset = 16.0;
++// Safari sizes its name and status labels 6pt wider than their text.
++constexpr CGFloat kLabelSlack = 6.0;
++
++NSFont* NameFont() {
++  return [NSFont systemFontOfSize:13.0];
++}
++
++NSFont* StatusFont() {
++  // Safari's status line keeps its digits a fixed width so the transferred
++  // size and speed don't jitter as they count up.
++  return [NSFont monospacedDigitSystemFontOfSize:11.0
++                                          weight:NSFontWeightRegular];
++}
++
++// "62.9 MB", "788 KB", "Zero KB". With `padded`, a whole number keeps its
++// decimal ("13.0 MB"), as Safari writes the received size against a known
++// total.
++NSString* FormatBytes(int64_t bytes, BOOL padded = NO) {
++  NSByteCountFormatter* const formatter = [[NSByteCountFormatter alloc] init];
++  formatter.countStyle = NSByteCountFormatterCountStyleFile;
++  formatter.zeroPadsFractionDigits = padded;
++  return [formatter stringFromByteCount:bytes];
++}
++
++// Safari's status line, built from its own format strings:
++//   "13.0 MB of 62.9 MB (1.1 MB/sec) — 44 seconds remaining"
++//   "9.3 MB of ? (788 KB/sec)", "30.7 MB of 31.5 MB",
++//   "28.4 MB of 62.9 MB — stopped",
++//   "6.3 MB of 21 MB — The network connection was lost.",
++//   "Preparing to download", "31.5 MB".
++NSString* StatusText(GalliumDownloadEntry* entry) {
++  const BOOL knowsTotal = entry.totalBytes > 0;
++  NSString* const transferred = [NSString
++      stringWithFormat:@"%@ of %@", FormatBytes(entry.receivedBytes, knowsTotal),
++                       knowsTotal ? FormatBytes(entry.totalBytes) : @"?"];
++  switch (entry.state) {
++    case GalliumDownloadStateInProgress: {
++      if (entry.preparing) {
++        return @"Preparing to download";
++      }
++      // Without an estimate Safari shows the speed only when there's no total
++      // to measure against.
++      if (entry.timeRemaining < 0.0 && knowsTotal) {
++        return transferred;
++      }
++      NSString* const speed =
++          [NSString stringWithFormat:@"%@ (%@/sec)", transferred,
++                                     FormatBytes(entry.bytesPerSecond)];
++      if (entry.timeRemaining < 0.0) {
++        return speed;
++      }
++      NSDateComponentsFormatter* const formatter =
++          [[NSDateComponentsFormatter alloc] init];
++      formatter.unitsStyle = NSDateComponentsFormatterUnitsStyleFull;
++      formatter.includesTimeRemainingPhrase = YES;
++      formatter.maximumUnitCount = 1;
++      NSString* const remaining =
++          [formatter stringFromTimeInterval:std::max(1.0, entry.timeRemaining)];
++      return [NSString stringWithFormat:@"%@ — %@", speed, remaining];
++    }
++    case GalliumDownloadStateStopped:
++      return [NSString stringWithFormat:@"%@ — %@", transferred,
++                                        entry.failureDescription ?: @"stopped"];
++    case GalliumDownloadStateComplete:
++      return FormatBytes(std::max(entry.totalBytes, entry.receivedBytes));
++    case GalliumDownloadStateFailed:
++      return entry.failureDescription ?: @"";
++  }
++}
++
++// Only a running download has a progress bar; a stopped one lays out like a
++// finished one.
++BOOL ShowsProgress(GalliumDownloadEntry* entry) {
++  return entry.state == GalliumDownloadStateInProgress;
++}
++
++// In-progress and stopped rows carry a stop or reload button before Show in
++// Finder. Safari offers nothing to retry a download that failed for good.
++BOOL HasStopOrReload(GalliumDownloadEntry* entry) {
++  return entry.state == GalliumDownloadStateInProgress ||
++         entry.state == GalliumDownloadStateStopped;
++}
++
++// The popover content width that fits a row's name and status unclipped.
++CGFloat ContentWidthForEntry(GalliumDownloadEntry* entry) {
++  static NSTextField* sizingLabel = [NSTextField labelWithString:@""];
++  sizingLabel.font = NameFont();
++  sizingLabel.stringValue = entry.filename ?: @"";
++  CGFloat textWidth = sizingLabel.intrinsicContentSize.width;
++  sizingLabel.font = StatusFont();
++  sizingLabel.stringValue = StatusText(entry);
++  textWidth = std::max(textWidth, sizingLabel.intrinsicContentSize.width) +
++              kLabelSlack;
++  CGFloat buttons = kTextEndToButtonCenter + kFinderCenterTrailing;
++  if (HasStopOrReload(entry)) {
++    buttons += kButtonSpacing;
++  }
++  return kCellInset + kTextX + textWidth + buttons + kCellInset;
++}
++
++NSImage* ButtonImage(NSImageName name, NSString* description) {
++  NSImage* image = [[NSImage imageNamed:name] copy];
++  image.accessibilityDescription = description;
++  return image;
++}
++
++NSTextField* MakeLabel(NSFont* font, NSColor* color) {
++  NSTextField* label = [NSTextField labelWithString:@""];
++  label.font = font;
++  label.textColor = color;
++  label.lineBreakMode = NSLineBreakByTruncatingMiddle;
++  label.cell.truncatesLastVisibleLine = YES;
++  return label;
+ }
+ 
+ }  // namespace
+ 
+ @implementation GalliumDownloadEntry
+-
+ @synthesize identifier = _identifier;
+ @synthesize filename = _filename;
+-@synthesize statusText = _statusText;
+-@synthesize progress = _progress;
+-@synthesize inProgress = _inProgress;
+-@synthesize completed = _completed;
+-@synthesize failed = _failed;
+-@synthesize canShowInFinder = _canShowInFinder;
++@synthesize state = _state;
++@synthesize receivedBytes = _receivedBytes;
++@synthesize totalBytes = _totalBytes;
++@synthesize bytesPerSecond = _bytesPerSecond;
++@synthesize timeRemaining = _timeRemaining;
++@synthesize preparing = _preparing;
++@synthesize failureDescription = _failureDescription;
++@synthesize fileURL = _fileURL;
++@synthesize sourceURL = _sourceURL;
+ @synthesize icon = _icon;
+-
+ @end
+ 
+-@interface GalliumDownloadRowView : NSView
++@class GalliumDownloadCellView;
+ 
+-- (instancetype)initWithEntry:(GalliumDownloadEntry*)entry
+-                     callback:(void (^)(GalliumDownloadEntry* entry,
+-                                        NSInteger actionKind))callback;
+-- (void)updateWithEntry:(GalliumDownloadEntry*)entry
+-               callback:(void (^)(GalliumDownloadEntry* entry,
+-                                  NSInteger actionKind))callback;
++// A row's stop, reload or Show in Finder button. Like Safari's it darkens
++// under the pointer and puts its help text in the row's status line. It draws
++// its glyph itself: NSButton snaps a 16.5pt image to 15pt.
++@interface GalliumDownloadRowButton : NSButton
++@property(nonatomic, weak) GalliumDownloadCellView* downloadCell;
++@property(nonatomic, strong) NSImage* glyph;
++@property(nonatomic, strong) NSColor* idleColor;
++@property(nonatomic, strong) NSColor* hoverColor;
++@property(nonatomic, readonly) BOOL hovered;
++@end
+ 
++@interface GalliumDownloadCellView : NSTableCellView
++@property(nonatomic, strong, nullable) GalliumDownloadEntry* entry;
++@property(nonatomic, copy, nullable) void (^action)
++    (GalliumDownloadEntry* entry, SEL selector);
++- (void)buttonHoverChanged:(GalliumDownloadRowButton*)button;
+ @end
+ 
+-@implementation GalliumDownloadRowView {
+-  GalliumDownloadEntry* __strong _entry;
+-  void (^_callback)(GalliumDownloadEntry*, NSInteger);
++@implementation GalliumDownloadRowButton {
+   NSTrackingArea* __strong _trackingArea;
+-  BOOL _hovered;
+-  NSImageView* __strong _iconView;
+-  NSTextField* __strong _nameLabel;
+-  NSProgressIndicator* __strong _progressBar;
+-  NSTextField* __strong _subLabel;
+-  NSButton* __strong _actionButton;
+ }
+ 
+-- (instancetype)initWithEntry:(GalliumDownloadEntry*)entry
+-                     callback:(void (^)(GalliumDownloadEntry* entry,
+-                                        NSInteger actionKind))callback {
+-  self = [super initWithFrame:NSMakeRect(0, 0, kPopoverWidth - 8.0, kRowHeight)];
+-  if (!self) {
+-    return nil;
++@synthesize downloadCell = _downloadCell;
++@synthesize glyph = _glyph;
++@synthesize idleColor = _idleColor;
++@synthesize hoverColor = _hoverColor;
++@synthesize hovered = _hovered;
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  if ((self = [super initWithFrame:frame])) {
++    self.bordered = NO;
++    self.title = @"";
++    self.focusRingType = NSFocusRingTypeNone;
++    self.refusesFirstResponder = YES;
+   }
+-  _entry = entry;
+-  _callback = [callback copy];
+-  self.wantsLayer = YES;
+-  self.layer.cornerRadius = 8.0;
+-  [self buildSubviews];
+-  [self updateWithEntry:entry callback:callback];
+   return self;
+ }
+ 
+-- (void)buildSubviews {
+-  const CGFloat iconSize = 32.0;
+-  _iconView = [[NSImageView alloc]
+-      initWithFrame:NSMakeRect(kHorizontalPad, (kRowHeight - iconSize) / 2.0,
+-                               iconSize, iconSize)];
+-  _iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+-  [self addSubview:_iconView];
+-
+-  const CGFloat rowWidth = kPopoverWidth - 8.0;
+-  const CGFloat textX = kHorizontalPad + iconSize + 10.0;
+-  const CGFloat buttonWidth = 24.0;
+-  const CGFloat textWidth =
+-      rowWidth - textX - buttonWidth - kHorizontalPad - 4.0;
+-
+-  _nameLabel = [NSTextField labelWithString:@""];
+-  _nameLabel.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+-  _nameLabel.textColor = [NSColor labelColor];
+-  _nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+-  _nameLabel.frame = NSMakeRect(textX, kRowHeight - 25.0, textWidth, 16.0);
+-  [self addSubview:_nameLabel];
+-
+-  _progressBar = [[NSProgressIndicator alloc]
+-      initWithFrame:NSMakeRect(textX, 19.0, textWidth, 6.0)];
+-  _progressBar.controlSize = NSControlSizeSmall;
+-  _progressBar.style = NSProgressIndicatorStyleBar;
+-  _progressBar.hidden = YES;
+-  [self addSubview:_progressBar];
+-
+-  _subLabel = [NSTextField labelWithString:@""];
+-  _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+-  [self addSubview:_subLabel];
+-
+-  _actionButton = [NSButton
+-      buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill"
+-                                accessibilityDescription:nil]
+-               target:self
+-               action:@selector(actionClicked:)];
+-  _actionButton.bordered = NO;
+-  _actionButton.focusRingType = NSFocusRingTypeNone;
+-  _actionButton.refusesFirstResponder = YES;
+-  _actionButton.contentTintColor = [NSColor secondaryLabelColor];
+-  _actionButton.frame =
+-      NSMakeRect(rowWidth - kHorizontalPad - buttonWidth + 4.0,
+-                 (kRowHeight - buttonWidth) / 2.0, buttonWidth, buttonWidth);
+-  _actionButton.hidden = YES;
+-  [self addSubview:_actionButton];
+-}
+-
+-- (void)updateWithEntry:(GalliumDownloadEntry*)entry
+-               callback:(void (^)(GalliumDownloadEntry* entry,
+-                                  NSInteger actionKind))callback {
+-  _entry = entry;
+-  _callback = [callback copy];
+-
+-  const CGFloat rowWidth = kPopoverWidth - 8.0;
+-  const CGFloat iconSize = 32.0;
+-  const CGFloat textX = kHorizontalPad + iconSize + 10.0;
+-  const CGFloat buttonWidth = 24.0;
+-  const CGFloat textWidth =
+-      rowWidth - textX - buttonWidth - kHorizontalPad - 4.0;
+-
+-  _iconView.image =
+-      entry.icon ?: [NSImage imageWithSystemSymbolName:@"doc.fill"
+-                              accessibilityDescription:nil];
+-  _nameLabel.stringValue = entry.filename ?: @"";
+-  _subLabel.stringValue = entry.statusText ?: @"";
+-
+-  if (entry.inProgress) {
+-    _progressBar.hidden = NO;
+-    if (entry.progress >= 0.0) {
+-      if (_progressBar.indeterminate) {
+-        [_progressBar stopAnimation:nil];
+-      }
+-      _progressBar.indeterminate = NO;
+-      _progressBar.minValue = 0.0;
+-      _progressBar.maxValue = 1.0;
+-      _progressBar.doubleValue = entry.progress;
+-    } else {
+-      if (!_progressBar.indeterminate) {
+-        _progressBar.indeterminate = YES;
+-        [_progressBar startAnimation:nil];
+-      }
+-    }
+-    _subLabel.font = [NSFont systemFontOfSize:11];
+-    _subLabel.textColor = [NSColor secondaryLabelColor];
+-    _subLabel.frame = NSMakeRect(textX, 4.0, textWidth, 14.0);
+-  } else {
+-    if (_progressBar.indeterminate) {
+-      [_progressBar stopAnimation:nil];
+-    }
+-    _progressBar.hidden = YES;
+-    _subLabel.font = [NSFont systemFontOfSize:11.5];
+-    _subLabel.textColor = entry.failed ? [NSColor systemRedColor]
+-                                       : [NSColor secondaryLabelColor];
+-    _subLabel.frame = NSMakeRect(textX, 13.0, textWidth, 15.0);
+-  }
+-
+-  NSString* symbolName = nil;
+-  NSInteger tag = -1;
+-  if (entry.inProgress) {
+-    symbolName = @"xmark.circle.fill";
+-    tag = 2;  // Cancel
+-  } else if (entry.failed) {
+-    symbolName = @"arrow.clockwise.circle.fill";
+-    tag = 2;  // Retry
+-  } else if (entry.canShowInFinder) {
+-    symbolName = @"magnifyingglass.circle.fill";
+-    tag = 1;  // Show in Finder
+-  }
+-
+-  if (symbolName) {
+-    _actionButton.image = [NSImage imageWithSystemSymbolName:symbolName
+-                                    accessibilityDescription:nil];
+-    _actionButton.tag = tag;
+-    _actionButton.hidden = NO;
+-  } else {
+-    _actionButton.hidden = YES;
+-  }
+-}
+-
+-- (void)actionClicked:(NSButton*)sender {
+-  if (_callback) {
+-    _callback(_entry, sender.tag);
+-  }
++- (void)drawRect:(NSRect)dirtyRect {
++  const NSRect bounds = self.bounds;
++  const NSRect glyphRect =
++      NSMakeRect(NSMidX(bounds) - kButtonImageSize / 2.0,
++                 NSMidY(bounds) - kButtonImageSize / 2.0, kButtonImageSize,
++                 kButtonImageSize);
++  NSColor* color = _hovered ? _hoverColor : _idleColor;
++  if (self.cell.highlighted) {
++    color = NSColor.labelColor;
++  }
++  // On a selected row Safari draws every button, reload included, in white.
++  if (_downloadCell.backgroundStyle == NSBackgroundStyleEmphasized) {
++    color = NSColor.alternateSelectedControlTextColor;
++  }
++  [_glyph drawInRect:glyphRect];
++  [color set];
++  NSRectFillUsingOperation(glyphRect, NSCompositingOperationSourceAtop);
++}
++
++- (void)setGlyph:(NSImage*)glyph {
++  _glyph = glyph;
++  [self setAccessibilityLabel:glyph.accessibilityDescription];
++  self.needsDisplay = YES;
+ }
+ 
+ - (void)updateTrackingAreas {
+@@ -230,131 +271,363 @@ NSButton* MakeHeaderButton(NSString* tit
+   [self addTrackingArea:_trackingArea];
+ }
+ 
++- (void)setHovered:(BOOL)hovered {
++  if (_hovered == hovered) {
++    return;
++  }
++  _hovered = hovered;
++  [self updateTint];
++  [self.downloadCell buttonHoverChanged:self];
++}
++
+ - (void)mouseEntered:(NSEvent*)event {
+-  _hovered = YES;
+-  [self updateHoverAppearance];
++  self.hovered = YES;
+ }
+ 
+ - (void)mouseExited:(NSEvent*)event {
+-  _hovered = NO;
+-  [self updateHoverAppearance];
++  self.hovered = NO;
++}
++
++- (void)setHidden:(BOOL)hidden {
++  [super setHidden:hidden];
++  if (hidden) {
++    self.hovered = NO;
++  }
++}
++
++- (void)updateTint {
++  self.needsDisplay = YES;
+ }
+ 
+-- (void)updateHoverAppearance {
+-  [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+-    if (self->_hovered) {
+-      self.layer.backgroundColor =
+-          [[NSColor labelColor] colorWithAlphaComponent:0.06].CGColor;
++- (void)setIdleColor:(NSColor*)idleColor {
++  _idleColor = idleColor;
++  [self updateTint];
++}
++
++@end
++
++@implementation GalliumDownloadCellView {
++  NSImageView* __strong _iconView;
++  NSImage* __strong _iconSource;
++  NSTextField* __strong _nameField;
++  NSTextField* __strong _statusField;
++  NSProgressIndicator* __strong _progressBar;
++  GalliumDownloadRowButton* __strong _stopReloadButton;
++  GalliumDownloadRowButton* __strong _finderButton;
++}
++
++@synthesize entry = _entry;
++@synthesize action = _action;
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  if (!(self = [super initWithFrame:frame])) {
++    return nil;
++  }
++  _iconView = [[NSImageView alloc] init];
++  _iconView.imageScaling = NSImageScaleProportionallyDown;
++  [self addSubview:_iconView];
++  self.imageView = _iconView;
++
++  _nameField = MakeLabel(NameFont(), NSColor.labelColor);
++  [self addSubview:_nameField];
++  self.textField = _nameField;
++
++  _progressBar = [[NSProgressIndicator alloc] init];
++  _progressBar.style = NSProgressIndicatorStyleBar;
++  _progressBar.controlSize = NSControlSizeSmall;
++  _progressBar.minValue = 0.0;
++  _progressBar.maxValue = 1.0;
++  [self addSubview:_progressBar];
++
++  _statusField = MakeLabel(StatusFont(), NSColor.secondaryLabelColor);
++  _statusField.lineBreakMode = NSLineBreakByTruncatingTail;
++  [self addSubview:_statusField];
++
++  _stopReloadButton = [[GalliumDownloadRowButton alloc] init];
++  _stopReloadButton.downloadCell = self;
++  _stopReloadButton.target = self;
++  _stopReloadButton.action = @selector(stopOrReload:);
++  [self addSubview:_stopReloadButton];
++
++  _finderButton = [[GalliumDownloadRowButton alloc] init];
++  _finderButton.downloadCell = self;
++  _finderButton.target = self;
++  _finderButton.action = @selector(showInFinder:);
++  _finderButton.glyph =
++      ButtonImage(NSImageNameRevealFreestandingTemplate, @"show in Finder");
++  _finderButton.idleColor = NSColor.tertiaryLabelColor;
++  _finderButton.hoverColor = NSColor.secondaryLabelColor;
++  [_finderButton setAccessibilityHelp:@"Show in Finder"];
++  [self addSubview:_finderButton];
++  return self;
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++
++- (void)setBackgroundStyle:(NSBackgroundStyle)backgroundStyle {
++  [super setBackgroundStyle:backgroundStyle];
++  _stopReloadButton.needsDisplay = YES;
++  _finderButton.needsDisplay = YES;
++}
++
++- (void)setEntry:(GalliumDownloadEntry*)entry {
++  _entry = entry;
++  if (entry.icon != _iconSource) {
++    _iconSource = entry.icon;
++    NSImage* icon = [entry.icon copy];
++    icon.size = NSMakeSize(kIconSize, kIconSize);
++    _iconView.image = icon;
++  }
++  _nameField.stringValue = entry.filename ?: @"";
++  [self setAccessibilityLabel:entry.filename];
++
++  const BOOL showsProgress = ShowsProgress(entry);
++  _progressBar.hidden = !showsProgress;
++  if (showsProgress) {
++    const BOOL indeterminate = entry.totalBytes <= 0;
++    if (_progressBar.indeterminate != indeterminate) {
++      _progressBar.indeterminate = indeterminate;
++    }
++    if (indeterminate) {
++      [_progressBar startAnimation:nil];
+     } else {
+-      self.layer.backgroundColor = NSColor.clearColor.CGColor;
++      [_progressBar stopAnimation:nil];
++      _progressBar.doubleValue =
++          entry.totalBytes > 0
++              ? static_cast<double>(entry.receivedBytes) / entry.totalBytes
++              : 0.0;
+     }
+-  }];
++  } else {
++    [_progressBar stopAnimation:nil];
++  }
++
++  _stopReloadButton.hidden = !HasStopOrReload(entry);
++  if (entry.state == GalliumDownloadStateInProgress) {
++    _stopReloadButton.glyph =
++        ButtonImage(NSImageNameStopProgressFreestandingTemplate, @"stop");
++    _stopReloadButton.idleColor = NSColor.tertiaryLabelColor;
++    _stopReloadButton.hoverColor = NSColor.secondaryLabelColor;
++    [_stopReloadButton setAccessibilityHelp:@"Stop downloading"];
++  } else {
++    _stopReloadButton.glyph =
++        ButtonImage(NSImageNameRefreshFreestandingTemplate, @"reload");
++    _stopReloadButton.idleColor = NSColor.systemOrangeColor;
++    _stopReloadButton.hoverColor = [NSColor.systemOrangeColor
++        blendedColorWithFraction:0.25
++                         ofColor:NSColor.blackColor];
++    [_stopReloadButton setAccessibilityHelp:@"Reload"];
++  }
++  [self updateStatus];
++  self.needsLayout = YES;
++}
++
++// Safari swaps the status line for the hovered button's help text.
++- (void)updateStatus {
++  NSString* status = StatusText(_entry);
++  for (GalliumDownloadRowButton* button in @[ _stopReloadButton, _finderButton ]) {
++    if (button.hovered && !button.hidden) {
++      status = button.accessibilityHelp;
++    }
++  }
++  _statusField.stringValue = status ?: @"";
++}
++
++- (void)buttonHoverChanged:(GalliumDownloadRowButton*)button {
++  [self updateStatus];
++}
++
++- (void)layout {
++  [super layout];
++  const NSRect bounds = self.bounds;
++  const CGFloat width = NSWidth(bounds);
++  _iconView.frame = NSMakeRect(kIconX, kIconY, kIconSize, kIconSize);
++
++  const CGFloat finderCenter = width - kFinderCenterTrailing;
++  const CGFloat stopCenter = finderCenter - kButtonSpacing;
++  const CGFloat buttonY = kButtonCenterY - kButtonSize / 2.0;
++  _finderButton.frame =
++      NSMakeRect(finderCenter - kButtonSize / 2.0, buttonY, kButtonSize,
++                 kButtonSize);
++  _stopReloadButton.frame =
++      NSMakeRect(stopCenter - kButtonSize / 2.0, buttonY, kButtonSize,
++                 kButtonSize);
++  const CGFloat textEnd =
++      (_stopReloadButton.hidden ? finderCenter : stopCenter) -
++      kTextEndToButtonCenter;
++  const CGFloat textWidth = std::max(0.0, textEnd - kTextX);
++
++  const BOOL showsProgress = !_progressBar.hidden;
++  _nameField.frame =
++      NSMakeRect(kTextX, showsProgress ? kNameYProgress : kNameYIdle, textWidth,
++                 kNameHeight);
++  _statusField.frame =
++      NSMakeRect(kTextX, showsProgress ? kStatusYProgress : kStatusYIdle,
++                 textWidth, kStatusHeight);
++  _progressBar.frame =
++      NSMakeRect(kTextX + kProgressInset, kProgressY,
++                 std::max(0.0, textWidth - 2.0 * kProgressInset),
++                 kProgressHeight);
++}
++
++- (void)stopOrReload:(id)sender {
++  if (_action && _entry) {
++    _action(_entry, _entry.state == GalliumDownloadStateInProgress
++                        ? @selector(downloadsPopover:stopEntry:)
++                        : @selector(downloadsPopover:resumeEntry:));
++  }
++}
++
++- (void)showInFinder:(id)sender {
++  if (_action && _entry) {
++    _action(_entry, @selector(downloadsPopover:showInFinderEntry:));
++  }
++}
++
++@end
++
++// Draws Safari's hairline between rows: 1pt, from the progress bar's leading
++// edge to the trailing edge of the row's content.
++@interface GalliumDownloadRowView : NSTableRowView
++@property(nonatomic) BOOL drawsSeparator;
++@end
++
++@implementation GalliumDownloadRowView
++
++@synthesize drawsSeparator = _drawsSeparator;
++
++- (void)setDrawsSeparator:(BOOL)drawsSeparator {
++  if (_drawsSeparator != drawsSeparator) {
++    _drawsSeparator = drawsSeparator;
++    self.needsDisplay = YES;
++  }
+ }
+ 
+-- (void)viewDidChangeEffectiveAppearance {
+-  [super viewDidChangeEffectiveAppearance];
+-  [self updateHoverAppearance];
++- (void)drawSeparatorInRect:(NSRect)dirtyRect {
++  if (!_drawsSeparator || self.selected || self.nextRowSelected) {
++    return;
++  }
++  const CGFloat x = kCellInset + kTextX + kProgressInset;
++  const NSRect line = NSMakeRect(x, NSHeight(self.bounds) - 1.0,
++                                 NSWidth(self.bounds) - x - kCellInset, 1.0);
++  [NSColor.separatorColor setFill];
++  NSRectFillUsingOperation(line, NSCompositingOperationSourceOver);
+ }
+ 
+-- (void)mouseDown:(NSEvent*)event {
+-  if (event.clickCount >= 2 && _callback && _entry.completed) {
+-    _callback(_entry, 0);  // Open
++@end
++
++// Removes the selected downloads on Delete, like Safari's list.
++@interface GalliumDownloadsTableView : NSTableView
++@property(nonatomic, copy, nullable) void (^deleteHandler)(void);
++@end
++
++@implementation GalliumDownloadsTableView
++
++@synthesize deleteHandler = _deleteHandler;
++
++- (void)keyDown:(NSEvent*)event {
++  const unichar key = event.charactersIgnoringModifiers.length
++                          ? [event.charactersIgnoringModifiers characterAtIndex:0]
++                          : 0;
++  if ((key == NSDeleteCharacter || key == NSDeleteFunctionKey) &&
++      _deleteHandler) {
++    _deleteHandler();
++    return;
+   }
++  [super keyDown:event];
+ }
+ 
+ @end
+ 
+-@interface GalliumDownloadsPopover () <NSPopoverDelegate>
++@interface GalliumDownloadsPopover () <NSPopoverDelegate,
++                                       NSTableViewDataSource,
++                                       NSTableViewDelegate,
++                                       NSMenuDelegate>
+ @end
+ 
+ @implementation GalliumDownloadsPopover {
+   __weak id<GalliumDownloadsPopoverDelegate> _delegate;
+   NSPopover* __strong _popover;
+-  NSViewController* __strong _contentController;
+-  NSView* __strong _containerView;
++  NSView* __strong _contentView;
++  NSTextField* __strong _titleField;
++  NSSegmentedControl* __strong _clearControl;
+   NSScrollView* __strong _scrollView;
+-  NSView* __strong _documentView;
+-  NSTextField* __strong _emptyLabel;
+-  NSButton* __strong _clearButton;
++  GalliumDownloadsTableView* __strong _tableView;
+   NSArray<GalliumDownloadEntry*>* __strong _entries;
+-  NSMutableDictionary<NSString*, GalliumDownloadRowView*>* __strong _rowCache;
+-  NSTimeInterval _lastCloseTime;
+   __weak NSView* _anchorView;
+-  __weak NSToolbarItem* _anchorToolbarItem;
++  CGFloat _contentWidth;
+ }
+ 
+ - (instancetype)initWithDelegate:(id<GalliumDownloadsPopoverDelegate>)delegate {
+-  self = [super init];
+-  if (!self) {
++  if (!(self = [super init])) {
+     return nil;
+   }
+   _delegate = delegate;
+   _entries = @[];
+-  _rowCache = [NSMutableDictionary dictionary];
++  _contentWidth = kMinContentWidth;
+ 
+-  _popover = [[NSPopover alloc] init];
+-  _popover.behavior = NSPopoverBehaviorTransient;
+-  _popover.animates = YES;
+-  _popover.delegate = self;
++  _contentView = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, 0, kMinContentWidth, kHeaderHeight)];
+ 
+-  _contentController = [[NSViewController alloc] init];
+-  _containerView = [[NSView alloc]
+-      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kHeaderHeight + kEmptyHeight)];
+-
+-  NSTextField* title = [NSTextField labelWithString:@"Downloads"];
+-  title.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+-  title.textColor = [NSColor labelColor];
+-  title.frame = NSMakeRect(kHorizontalPad, 10.0, 120.0, 20.0);
+-  title.autoresizingMask = NSViewMinYMargin;
+-
+-  _clearButton = MakeHeaderPillButton(@"Clear", self, @selector(clearClicked:));
+-  _clearButton.frame = NSMakeRect(kPopoverWidth - 62.0, 10.0, 48.0, 20.0);
+-  _clearButton.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+-
+-  NSButton* showAllButton =
+-      MakeHeaderButton(@"Show All…", self, @selector(showAllClicked:));
+-  showAllButton.frame = NSMakeRect(kPopoverWidth - 142.0, 9.0, 72.0, 22.0);
+-  showAllButton.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+-
+-  NSBox* divider = [[NSBox alloc]
+-      initWithFrame:NSMakeRect(0, kEmptyHeight, kPopoverWidth, 1.0)];
+-  divider.boxType = NSBoxSeparator;
+-  divider.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
++  _titleField = [NSTextField labelWithString:@"Downloads"];
++  _titleField.font = [NSFont systemFontOfSize:13.0];
++  _titleField.textColor = NSColor.labelColor;
++  _titleField.alignment = NSTextAlignmentCenter;
++  [_contentView addSubview:_titleField];
++
++  _clearControl = [NSSegmentedControl segmentedControlWithLabels:@[ @"Clear" ]
++                                                    trackingMode:NSSegmentSwitchTrackingMomentary
++                                                          target:self
++                                                          action:@selector(clear:)];
++  [_clearControl setAccessibilityLabel:@"Clear downloads"];
++  [_contentView addSubview:_clearControl];
++
++  _tableView = [[GalliumDownloadsTableView alloc] init];
++  _tableView.style = NSTableViewStyleInset;
++  _tableView.headerView = nil;
++  _tableView.rowHeight = kRowHeight;
++  _tableView.intercellSpacing =
++      NSMakeSize(_tableView.intercellSpacing.width, kRowPitch - kRowHeight);
++  _tableView.backgroundColor = NSColor.clearColor;
++  _tableView.allowsMultipleSelection = YES;
++  _tableView.allowsEmptySelection = YES;
++  _tableView.columnAutoresizingStyle =
++      NSTableViewUniformColumnAutoresizingStyle;
++  _tableView.dataSource = self;
++  _tableView.delegate = self;
++  _tableView.target = self;
++  _tableView.doubleAction = @selector(openClickedRow:);
++  [_tableView setAccessibilityLabel:@"Downloads"];
++  [_tableView setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
++  NSTableColumn* column = [[NSTableColumn alloc] initWithIdentifier:@"Download"];
++  column.resizingMask = NSTableColumnAutoresizingMask;
++  [_tableView addTableColumn:column];
++  __weak GalliumDownloadsPopover* weakSelf = self;
++  _tableView.deleteHandler = ^{
++    [weakSelf removeSelectedRows:nil];
++  };
++  NSMenu* menu = [[NSMenu alloc] init];
++  menu.delegate = self;
++  _tableView.menu = menu;
+ 
+-  _scrollView = [[NSScrollView alloc]
+-      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight)];
++  _scrollView = [[NSScrollView alloc] init];
+   _scrollView.drawsBackground = NO;
++  _scrollView.borderType = NSNoBorder;
+   _scrollView.hasVerticalScroller = YES;
+   _scrollView.autohidesScrollers = YES;
+-  _scrollView.borderType = NSNoBorder;
+-  _scrollView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  _scrollView.documentView = _tableView;
++  [_contentView addSubview:_scrollView];
+ 
+-  _documentView = [[NSView alloc]
+-      initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight)];
+-  _scrollView.documentView = _documentView;
+-
+-  _emptyLabel = [NSTextField labelWithString:@"No Recent Downloads"];
+-  _emptyLabel.font = [NSFont systemFontOfSize:12.5];
+-  _emptyLabel.textColor = [NSColor secondaryLabelColor];
+-  _emptyLabel.alignment = NSTextAlignmentCenter;
+-  _emptyLabel.frame = NSMakeRect(16.0, 34.0, kPopoverWidth - 32.0, 20.0);
+-  _emptyLabel.autoresizingMask = NSViewWidthSizable;
+-
+-  // Position header above scroll view.
+-  NSView* headerView = [[NSView alloc]
+-      initWithFrame:NSMakeRect(0, kEmptyHeight, kPopoverWidth, kHeaderHeight)];
+-  headerView.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+-  [headerView addSubview:title];
+-  [headerView addSubview:showAllButton];
+-  [headerView addSubview:_clearButton];
+-
+-  [_containerView addSubview:_scrollView];
+-  [_containerView addSubview:_emptyLabel];
+-  [_containerView addSubview:divider];
+-  [_containerView addSubview:headerView];
++  NSViewController* controller = [[NSViewController alloc] init];
++  controller.view = _contentView;
+ 
+-  _contentController.view = _containerView;
+-  _popover.contentViewController = _contentController;
++  _popover = [[NSPopover alloc] init];
++  _popover.behavior = NSPopoverBehaviorTransient;
++  _popover.animates = YES;
++  _popover.delegate = self;
++  _popover.contentViewController = controller;
++  [self layoutContent];
+   return self;
+ }
+ 
+@@ -366,171 +639,372 @@ NSButton* MakeHeaderButton(NSString* tit
+   return _popover.shown;
+ }
+ 
+-- (BOOL)wasClosedRecently {
+-  return _lastCloseTime > 0 && (CACurrentMediaTime() - _lastCloseTime) < 0.25;
+-}
++#pragma mark - Layout
+ 
+-- (void)popoverDidClose:(NSNotification*)notification {
+-  _lastCloseTime = CACurrentMediaTime();
+-  _anchorView = nil;
+-  _anchorToolbarItem = nil;
++// The list grows with its rows up to kMaxVisibleRows; Safari's popover is
++// never shorter than one row.
++- (NSSize)contentSize {
++  const CGFloat chrome = kHeaderHeight + 2.0 * kListVerticalPadding;
++  // The list grows with its rows (Safari showed eight without scrolling)
++  // until the popover would run off the bottom of the screen.
++  NSInteger maxRows = std::max<NSUInteger>(_entries.count, 1);
++  NSView* const anchor = _anchorView;
++  if (anchor.window) {
++    const NSRect anchorRect = [anchor.window
++        convertRectToScreen:[anchor convertRect:anchor.bounds toView:nil]];
++    const CGFloat available = NSMinY(anchorRect) -
++                              NSMinY(anchor.window.screen.visibleFrame) -
++                              kScreenBottomMargin - chrome;
++    maxRows = std::max<NSInteger>(1, floor(available / kRowPitch));
++  }
++  const NSInteger rows =
++      std::clamp<NSInteger>(_entries.count, 1, maxRows);
++  return NSMakeSize(_contentWidth, chrome + rows * kRowPitch);
++}
++
++- (CGFloat)fittingContentWidth {
++  CGFloat width = kMinContentWidth;
++  for (GalliumDownloadEntry* entry in _entries) {
++    width = std::max(width, ContentWidthForEntry(entry));
++  }
++  return std::min(width, kMaxContentWidth);
++}
++
++- (void)layoutContent {
++  const NSSize size = [self contentSize];
++  _contentView.frame = NSMakeRect(0, 0, size.width, size.height);
++  // The title is centered over the content and shares Clear's center line.
++  [_clearControl sizeToFit];
++  const NSSize clearSize = _clearControl.frame.size;
++  const CGFloat clearCenterY = size.height - kClearTop - clearSize.height / 2.0;
++  _clearControl.frame =
++      NSMakeRect(size.width - kClearTrailing - clearSize.width,
++                 size.height - kClearTop - clearSize.height, clearSize.width,
++                 clearSize.height);
++  [_titleField sizeToFit];
++  const NSSize titleSize = _titleField.frame.size;
++  _titleField.frame = NSMakeRect((size.width - titleSize.width) / 2.0,
++                                 round(clearCenterY - titleSize.height / 2.0),
++                                 titleSize.width, titleSize.height);
++  _scrollView.frame =
++      NSMakeRect(0, 0, size.width, size.height - kHeaderHeight);
++  _clearControl.enabled = [self clearableEntries].count > 0;
++  if (_popover.shown && !NSEqualSizes(_popover.contentSize, size)) {
++    _popover.contentSize = size;
++  }
++}
++
++#pragma mark - Entries
++
++- (NSArray<GalliumDownloadEntry*>*)clearableEntries {
++  return [_entries filteredArrayUsingPredicate:
++                       [NSPredicate predicateWithBlock:^BOOL(
++                                        GalliumDownloadEntry* entry,
++                                        NSDictionary* bindings) {
++                         return entry.state != GalliumDownloadStateInProgress;
++                       }]];
+ }
+ 
+ - (void)updateEntries:(NSArray<GalliumDownloadEntry*>*)entries {
++  NSArray<GalliumDownloadEntry*>* const old = _entries;
+   _entries = [entries copy] ?: @[];
+   if (!_popover.shown) {
+     return;
+   }
+-  if ((_anchorToolbarItem && !_anchorToolbarItem.toolbar) ||
+-      (_anchorView && (!_anchorView.window || _anchorView.hiddenOrHasHiddenAncestor))) {
+-    [_popover close];
+-    return;
++  if ([[old valueForKey:@"identifier"]
++          isEqualToArray:[_entries valueForKey:@"identifier"]]) {
++    // Same rows: update them in place so nothing flickers or moves.
++    [_entries enumerateObjectsUsingBlock:^(GalliumDownloadEntry* entry,
++                                           NSUInteger row, BOOL* stop) {
++      GalliumDownloadCellView* cell =
++          [self->_tableView viewAtColumn:0 row:row makeIfNecessary:NO];
++      cell.entry = entry;
++    }];
++  } else {
++    [self reloadKeepingSelection];
+   }
+-  [self rebuildListResettingScroll:NO];
++  // Like Safari's, the open popover widens to fit longer status text but
++  // doesn't narrow until it next opens.
++  _contentWidth = std::max(_contentWidth, [self fittingContentWidth]);
++  [self layoutContent];
++}
++
++- (void)reloadKeepingSelection {
++  NSMutableSet<NSString*>* const keep = [NSMutableSet set];
++  [_tableView.selectedRowIndexes enumerateIndexesUsingBlock:^(NSUInteger row,
++                                                              BOOL* stop) {
++    GalliumDownloadCellView* cell =
++        [self->_tableView viewAtColumn:0 row:row makeIfNecessary:NO];
++    if (cell.entry.identifier) {
++      [keep addObject:cell.entry.identifier];
++    }
++  }];
++  [_tableView reloadData];
++  NSIndexSet* const reselect =
++      [_entries indexesOfObjectsPassingTest:^BOOL(GalliumDownloadEntry* entry,
++                                                  NSUInteger row, BOOL* stop) {
++        return [keep containsObject:entry.identifier];
++      }];
++  [_tableView selectRowIndexes:reselect byExtendingSelection:NO];
+ }
+ 
+-- (void)rebuildListResettingScroll:(BOOL)resetScroll {
+-  const NSPoint previousOrigin = _scrollView.contentView.bounds.origin;
+-  for (NSView* sub in [_documentView.subviews copy]) {
+-    [sub removeFromSuperview];
+-  }
+-
+-  const NSUInteger count = _entries.count;
+-  const CGFloat listHeight =
+-      count == 0 ? kEmptyHeight : MIN(count * kRowHeight, kMaxListHeight);
+-  const CGFloat totalHeight = kHeaderHeight + listHeight;
+-  _popover.contentSize = NSMakeSize(kPopoverWidth, totalHeight);
+-  _containerView.frame = NSMakeRect(0, 0, kPopoverWidth, totalHeight);
+-  _emptyLabel.hidden = (count > 0);
+-
+-  _clearButton.enabled = (count > 0);
+-  if (count == 0) {
+-    [_rowCache removeAllObjects];
+-    _documentView.frame = NSMakeRect(0, 0, kPopoverWidth, kEmptyHeight);
++#pragma mark - Showing
++
++- (void)toggleRelativeToToolbarItem:(nullable NSToolbarItem*)item
++                       fallbackView:(nullable NSView*)anchorView {
++  if (_popover.shown) {
++    [_popover close];
+     return;
+   }
+-
+-  NSMutableSet<NSString*>* seenIds = [NSMutableSet setWithCapacity:count];
+-  const CGFloat docHeight = count * kRowHeight;
+-  _documentView.frame = NSMakeRect(0, 0, kPopoverWidth, docHeight);
+-  __weak GalliumDownloadsPopover* weakSelf = self;
+-  auto callback = ^(GalliumDownloadEntry* item, NSInteger actionKind) {
+-    GalliumDownloadsPopover* strongSelf = weakSelf;
+-    if (!strongSelf || !strongSelf->_delegate) {
++  _anchorView = anchorView;
++  _contentWidth = [self fittingContentWidth];
++  [_tableView reloadData];
++  [_tableView deselectAll:nil];
++  [self layoutContent];
++  _popover.contentSize = [self contentSize];
++  if (@available(macOS 14, *)) {
++    if (item.toolbar) {
++      [_popover showRelativeToToolbarItem:item];
++      [self focusClearControl];
+       return;
+     }
+-    if (actionKind == 0) {
+-      [strongSelf->_delegate downloadsPopover:strongSelf openEntry:item];
+-    } else if (actionKind == 1) {
+-      [strongSelf->_delegate downloadsPopover:strongSelf
+-                            showInFinderEntry:item];
+-    } else if (actionKind == 2) {
+-      [strongSelf->_delegate downloadsPopover:strongSelf
+-                           cancelOrRetryEntry:item];
+-    }
+-  };
+-
+-  for (NSUInteger i = 0; i < count; ++i) {
+-    GalliumDownloadEntry* entry = _entries[i];
+-    if (entry.identifier) {
+-      [seenIds addObject:entry.identifier];
+-    }
+-    GalliumDownloadRowView* row =
+-        entry.identifier ? _rowCache[entry.identifier] : nil;
+-    if (row) {
+-      [row updateWithEntry:entry callback:callback];
+-    } else {
+-      row = [[GalliumDownloadRowView alloc] initWithEntry:entry
+-                                                 callback:callback];
+-      if (entry.identifier) {
+-        _rowCache[entry.identifier] = row;
+-      }
+-    }
+-    CGFloat y = docHeight - ((CGFloat)(i + 1) * kRowHeight);
+-    row.frame = NSMakeRect(4.0, y, kPopoverWidth - 8.0, kRowHeight);
+-    [_documentView addSubview:row];
+-    if (i + 1 < count) {
+-      NSBox* sep = [[NSBox alloc]
+-          initWithFrame:NSMakeRect(56.0, y, kPopoverWidth - 70.0, 1.0)];
+-      sep.boxType = NSBoxSeparator;
+-      [_documentView addSubview:sep];
+-    }
+   }
++  if (anchorView.window && !anchorView.hiddenOrHasHiddenAncestor) {
++    [_popover showRelativeToRect:anchorView.bounds
++                          ofView:anchorView
++                   preferredEdge:NSRectEdgeMinY];
++    [self focusClearControl];
++  }
++}
+ 
+-  for (NSString* key in [_rowCache.allKeys copy]) {
+-    if (![seenIds containsObject:key]) {
+-      [_rowCache removeObjectForKey:key];
+-    }
++// Safari's popover opens with Clear as the first responder.
++- (void)focusClearControl {
++  [_contentView.window makeFirstResponder:_clearControl];
++}
++
++- (void)close {
++  [_popover close];
++}
++
++// A click on the Downloads button itself closes the popover through the
++// button's action; letting the transient popover close on that mouse-down
++// would reopen it straight away.
++- (BOOL)popoverShouldClose:(NSPopover*)popover {
++  NSEvent* const event = NSApp.currentEvent;
++  NSView* const anchor = _anchorView;
++  if (event.type != NSEventTypeLeftMouseDown || !anchor ||
++      event.window != anchor.window) {
++    return YES;
++  }
++  const NSPoint point = [anchor convertPoint:event.locationInWindow
++                                    fromView:nil];
++  return !NSPointInRect(point, anchor.bounds);
++}
++
++- (void)popoverDidClose:(NSNotification*)notification {
++  _anchorView = nil;
++}
++
++#pragma mark - NSTableViewDataSource / NSTableViewDelegate
++
++- (NSInteger)numberOfRowsInTableView:(NSTableView*)tableView {
++  return _entries.count;
++}
++
++- (NSView*)tableView:(NSTableView*)tableView
++    viewForTableColumn:(NSTableColumn*)tableColumn
++                   row:(NSInteger)row {
++  GalliumDownloadCellView* cell =
++      [tableView makeViewWithIdentifier:@"DownloadCell" owner:self];
++  if (!cell) {
++    cell = [[GalliumDownloadCellView alloc] initWithFrame:NSZeroRect];
++    cell.identifier = @"DownloadCell";
++    __weak GalliumDownloadsPopover* weakSelf = self;
++    cell.action = ^(GalliumDownloadEntry* entry, SEL selector) {
++      [weakSelf performDelegateSelector:selector entry:entry];
++    };
++  }
++  cell.entry = _entries[row];
++  return cell;
++}
++
++- (NSTableRowView*)tableView:(NSTableView*)tableView
++               rowViewForRow:(NSInteger)row {
++  GalliumDownloadRowView* rowView =
++      [tableView makeViewWithIdentifier:@"DownloadRow" owner:self];
++  if (!rowView) {
++    rowView = [[GalliumDownloadRowView alloc] init];
++    rowView.identifier = @"DownloadRow";
++  }
++  rowView.drawsSeparator = row + 1 < static_cast<NSInteger>(_entries.count);
++  return rowView;
++}
++
++- (void)tableView:(NSTableView*)tableView
++    didAddRowView:(NSTableRowView*)rowView
++           forRow:(NSInteger)row {
++  static_cast<GalliumDownloadRowView*>(rowView).drawsSeparator =
++      row + 1 < static_cast<NSInteger>(_entries.count);
++}
++
++- (id<NSPasteboardWriting>)tableView:(NSTableView*)tableView
++              pasteboardWriterForRow:(NSInteger)row {
++  GalliumDownloadEntry* const entry = _entries[row];
++  if (entry.state != GalliumDownloadStateComplete || !entry.fileURL) {
++    return nil;
+   }
++  return entry.fileURL;
++}
++
++#pragma mark - Actions
+ 
+-  const CGFloat maxScrollY = MAX(0.0, docHeight - listHeight);
+-  if (resetScroll) {
+-    [_documentView scrollPoint:NSMakePoint(0, maxScrollY)];
+-  } else if (docHeight > listHeight) {
+-    [_documentView scrollPoint:NSMakePoint(0, MIN(previousOrigin.y, maxScrollY))];
++- (void)performDelegateSelector:(SEL)selector
++                          entry:(GalliumDownloadEntry*)entry {
++  id<GalliumDownloadsPopoverDelegate> delegate = _delegate;
++  if (selector == @selector(downloadsPopover:stopEntry:)) {
++    [delegate downloadsPopover:self stopEntry:entry];
++  } else if (selector == @selector(downloadsPopover:resumeEntry:)) {
++    [delegate downloadsPopover:self resumeEntry:entry];
++  } else if (selector == @selector(downloadsPopover:showInFinderEntry:)) {
++    [delegate downloadsPopover:self showInFinderEntry:entry];
+   }
+ }
+ 
+-- (void)showRelativeToView:(NSView*)anchorView {
+-  if (_popover.shown || [self wasClosedRecently]) {
+-    if (_popover.shown) {
+-      [_popover close];
+-    }
++- (void)openClickedRow:(id)sender {
++  const NSInteger row = _tableView.clickedRow;
++  if (row < 0 || row >= static_cast<NSInteger>(_entries.count)) {
+     return;
+   }
+-  if (!anchorView || !anchorView.window ||
+-      anchorView.hiddenOrHasHiddenAncestor || NSIsEmptyRect(anchorView.bounds)) {
+-    return;
++  GalliumDownloadEntry* const entry = _entries[row];
++  if (entry.state == GalliumDownloadStateComplete) {
++    [_delegate downloadsPopover:self openEntry:entry];
+   }
+-  _anchorView = anchorView;
+-  _anchorToolbarItem = nil;
+-  [self rebuildListResettingScroll:YES];
+-  [_popover showRelativeToRect:anchorView.bounds
+-                        ofView:anchorView
+-                 preferredEdge:NSRectEdgeMinY];
+ }
+ 
+-- (void)showRelativeToToolbarItem:(nullable NSToolbarItem*)item
+-                     fallbackView:(nullable NSView*)anchorView {
+-  if (_popover.shown || [self wasClosedRecently]) {
+-    if (_popover.shown) {
+-      [_popover close];
+-    }
+-    return;
++- (void)clear:(id)sender {
++  NSArray<GalliumDownloadEntry*>* const clearable = [self clearableEntries];
++  if (clearable.count) {
++    [_delegate downloadsPopover:self removeEntries:clearable];
+   }
+-  if (@available(macOS 14, *)) {
+-    if (item && item.toolbar) {
+-      _anchorToolbarItem = item;
+-      _anchorView = nil;
+-      [self rebuildListResettingScroll:YES];
+-      [_popover showRelativeToToolbarItem:item];
+-      return;
++}
++
++// The rows a context menu command applies to: the selection when the clicked
++// row is part of it, otherwise just the clicked row.
++- (NSArray<GalliumDownloadEntry*>*)targetEntries {
++  const NSInteger clicked = _tableView.clickedRow;
++  NSIndexSet* rows = _tableView.selectedRowIndexes;
++  if (clicked >= 0 && ![rows containsIndex:clicked]) {
++    rows = [NSIndexSet indexSetWithIndex:clicked];
++  }
++  rows = [rows indexesPassingTest:^BOOL(NSUInteger row, BOOL* stop) {
++    return row < self->_entries.count;
++  }];
++  return [_entries objectsAtIndexes:rows];
++}
++
++- (void)removeSelectedRows:(id)sender {
++  NSArray<GalliumDownloadEntry*>* const entries =
++      [[self targetEntries] filteredArrayUsingPredicate:
++                                [NSPredicate predicateWithBlock:^BOOL(
++                                                 GalliumDownloadEntry* entry,
++                                                 NSDictionary* bindings) {
++                                  return entry.state !=
++                                         GalliumDownloadStateInProgress;
++                                }]];
++  if (entries.count) {
++    [_delegate downloadsPopover:self removeEntries:entries];
++  }
++}
++
++- (void)openSelected:(id)sender {
++  for (GalliumDownloadEntry* entry in [self targetEntries]) {
++    if (entry.state == GalliumDownloadStateComplete) {
++      [_delegate downloadsPopover:self openEntry:entry];
+     }
+   }
+-  if (anchorView && anchorView.window &&
+-      !anchorView.hiddenOrHasHiddenAncestor &&
+-      !NSIsEmptyRect(anchorView.bounds)) {
+-    _anchorView = anchorView;
+-    _anchorToolbarItem = nil;
+-    [self rebuildListResettingScroll:YES];
+-    [_popover showRelativeToRect:anchorView.bounds
+-                          ofView:anchorView
+-                   preferredEdge:NSRectEdgeMinY];
++}
++
++- (void)showSelectedInFinder:(id)sender {
++  for (GalliumDownloadEntry* entry in [self targetEntries]) {
++    [_delegate downloadsPopover:self showInFinderEntry:entry];
+   }
+ }
+ 
+-- (void)close {
+-  [_popover close];
++- (void)stopSelected:(id)sender {
++  for (GalliumDownloadEntry* entry in [self targetEntries]) {
++    if (entry.state == GalliumDownloadStateInProgress) {
++      [_delegate downloadsPopover:self stopEntry:entry];
++    }
++  }
+ }
+ 
+-- (void)clearClicked:(id)sender {
+-  [_popover close];
+-  [_delegate downloadsPopoverClearAll:self];
++- (void)resumeSelected:(id)sender {
++  for (GalliumDownloadEntry* entry in [self targetEntries]) {
++    if (entry.state == GalliumDownloadStateStopped) {
++      [_delegate downloadsPopover:self resumeEntry:entry];
++    }
++  }
+ }
+ 
+-- (void)showAllClicked:(id)sender {
+-  [_popover close];
+-  [_delegate downloadsPopoverShowAll:self];
++- (void)copyAddresses:(id)sender {
++  NSMutableArray<NSURL*>* urls = [NSMutableArray array];
++  for (GalliumDownloadEntry* entry in [self targetEntries]) {
++    if (entry.sourceURL) {
++      [urls addObject:entry.sourceURL];
++    }
++  }
++  if (!urls.count) {
++    return;
++  }
++  NSPasteboard* const pasteboard = NSPasteboard.generalPasteboard;
++  [pasteboard clearContents];
++  [pasteboard writeObjects:urls];
++}
++
++#pragma mark - NSMenuDelegate
++
++// Safari's menu lists only what applies to the clicked downloads; for one
++// in progress that's Show in Finder, Stop and Copy Address.
++- (void)menuNeedsUpdate:(NSMenu*)menu {
++  [menu removeAllItems];
++  NSArray<GalliumDownloadEntry*>* const targets = [self targetEntries];
++  if (!targets.count) {
++    return;
++  }
++  NSSet<NSNumber*>* const states = [NSSet setWithArray:[targets valueForKey:@"state"]];
++  if ([states containsObject:@(GalliumDownloadStateComplete)]) {
++    [menu addItemWithTitle:@"Open"
++                    action:@selector(openSelected:)
++             keyEquivalent:@""];
++  }
++  [menu addItemWithTitle:@"Show in Finder"
++                  action:@selector(showSelectedInFinder:)
++           keyEquivalent:@""];
++  if ([states containsObject:@(GalliumDownloadStateInProgress)]) {
++    [menu addItemWithTitle:@"Stop"
++                    action:@selector(stopSelected:)
++             keyEquivalent:@""];
++  }
++  if ([states containsObject:@(GalliumDownloadStateStopped)]) {
++    [menu addItemWithTitle:@"Resume"
++                    action:@selector(resumeSelected:)
++             keyEquivalent:@""];
++  }
++  [menu addItemWithTitle:targets.count > 1 ? @"Copy Addresses" : @"Copy Address"
++                  action:@selector(copyAddresses:)
++           keyEquivalent:@""];
++  // Anything that isn't downloading can come off the list.
++  const BOOL allInProgress = [states
++      isEqualToSet:[NSSet setWithObject:@(GalliumDownloadStateInProgress)]];
++  if (!allInProgress) {
++    [menu addItem:[NSMenuItem separatorItem]];
++    [menu addItemWithTitle:@"Remove From Downloads List"
++                    action:@selector(removeSelectedRows:)
++             keyEquivalent:@""];
++  }
++  for (NSMenuItem* item in menu.itemArray) {
++    item.target = self;
++  }
+ }
+ 
+ @end
+Index: src/chrome/browser/ui/views/gallium/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/ui/views/gallium/BUILD.gn
++++ src/chrome/browser/ui/views/gallium/BUILD.gn
+@@ -183,6 +183,7 @@ if (is_mac) {
+       "//components/zoom",
+       "//content/public/browser",
+       "//extensions/common",
++      "//net",
+       "//third_party/blink/public/common:headers",
+       "//ui/base",
+       "//ui/color",
+Index: src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/gallium/appkit_toolbar_mac.h
++++ src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.h
+@@ -9,7 +9,6 @@
+ 
+ #include <memory>
+ #include <optional>
+-#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -21,6 +20,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/command_observer.h"
++#include "chrome/browser/download/download_commands.h"
+ #include "chrome/browser/download/download_ui_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+@@ -135,9 +135,9 @@ class AppKitToolbarMac : public gallium:
+   void ToggleDownloads(NSToolbarItem* item, NSView* anchor_view);
+   void OpenDownload(const std::string& identifier);
+   void ShowDownloadInFinder(const std::string& identifier);
+-  void CancelOrRetryDownload(const std::string& identifier);
+-  void ClearDownloads();
+-  void ShowAllDownloads();
++  void StopDownload(const std::string& identifier);
++  void ResumeDownload(const std::string& identifier);
++  void RemoveDownloads(const std::vector<std::string>& identifiers);
+ 
+   void ToggleExtensions(NSToolbarItem* item, NSView* anchor_view);
+   void ActivateExtension(const std::string& action_id, NSView* anchor_view);
+@@ -234,6 +234,8 @@ class AppKitToolbarMac : public gallium:
+   void SyncExtensions();
+   void SyncDownloads();
+   DownloadUIModel* FindDownloadModel(const std::string& identifier) const;
++  void RunDownloadCommand(const std::string& identifier,
++                          DownloadCommands::Command command);
+   std::optional<gfx::Rect> ScreenRectForView(NSView* view) const;
+   NSMenu* BuildHistoryMenu(bool backward);
+   void OnThumbnailImageAvailable(int64_t identifier, gfx::ImageSkia image);
+@@ -283,7 +285,11 @@ class AppKitToolbarMac : public gallium:
+ 
+   // Active download snapshot backing GalliumDownloadsPopover actions.
+   std::vector<DownloadUIModel::DownloadUIModelPtr> download_models_;
+-  std::set<std::string> cleared_download_ids_;
++  // File icons for the downloads list, keyed by path, so progress updates
++  // reuse them.
++  NSMutableDictionary<NSString*, NSImage*>* __strong download_icons_;
++  // True while RemoveDownloads() removes items, which notifies synchronously.
++  bool removing_downloads_ = false;
+ 
+   // Active thumbnail subscription while hovering an inactive tab.
+   int64_t preview_identifier_ = 0;
+Index: src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+===================================================================
+--- src.orig/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
++++ src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+@@ -8,9 +8,13 @@
+ #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+ #include <algorithm>
+ #include <cmath>
++#include <functional>
++#include <ranges>
++#include <set>
+ #include <utility>
+ #include <vector>
+ 
++#include "base/apple/foundation_util.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -21,6 +25,7 @@
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
+ #include "chrome/browser/download/download_commands.h"
++#include "chrome/browser/download/offline_item_utils.h"
+ #include "chrome/browser/extensions/extension_context_menu_model.h"
+ #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
+ #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
+@@ -75,6 +80,7 @@
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
++#include "net/base/apple/url_conversions.h"
+ #include "skia/ext/skia_utils_mac.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "ui/base/accelerators/accelerator.h"
+@@ -94,6 +100,88 @@ namespace {
+ // Measured from Safari 27.2's `BrowserWindowController._tabBarViewController`
+ // titlebar accessory: 38pt tall (`top: 0, bottom: 6` around 32pt tab pills).
+ constexpr CGFloat kSeparateTabBarHeight = 38.0;
++
++// Safari words a failed download with the system's description of its error:
++// CFNetwork's for network failures ("The network connection was lost."),
++// Foundation's for file ones ("The file couldn’t be saved."). Returns nil for
++// downloads the user stopped, which Safari calls "stopped".
++NSString* FailureDescription(DownloadUIModel* model) {
++  using offline_items_collection::FailState;
++  NSInteger url_error = 0;
++  NSInteger file_error = 0;
++  const FailState state = model->GetLastFailState();
++  switch (state) {
++    case FailState::NO_FAILURE:
++    case FailState::USER_CANCELED:
++    case FailState::USER_SHUTDOWN:
++    case FailState::CRASH:
++      return nil;
++    case FailState::NETWORK_FAILED:
++    case FailState::NETWORK_INSTABILITY:
++    case FailState::SERVER_CONTENT_LENGTH_MISMATCH:
++      url_error = NSURLErrorNetworkConnectionLost;
++      break;
++    case FailState::NETWORK_TIMEOUT:
++      url_error = NSURLErrorTimedOut;
++      break;
++    case FailState::NETWORK_DISCONNECTED:
++      url_error = NSURLErrorNotConnectedToInternet;
++      break;
++    case FailState::NETWORK_SERVER_DOWN:
++    case FailState::SERVER_UNREACHABLE:
++      url_error = NSURLErrorCannotConnectToHost;
++      break;
++    case FailState::NETWORK_INVALID_REQUEST:
++      url_error = NSURLErrorBadURL;
++      break;
++    case FailState::SERVER_FAILED:
++    case FailState::SERVER_NO_RANGE:
++    case FailState::SERVER_BAD_CONTENT:
++    case FailState::SERVER_UNAUTHORIZED:
++    case FailState::SERVER_FORBIDDEN:
++    case FailState::SERVER_CROSS_ORIGIN_REDIRECT:
++      url_error = NSURLErrorBadServerResponse;
++      break;
++    case FailState::SERVER_CERT_PROBLEM:
++      url_error = NSURLErrorServerCertificateUntrusted;
++      break;
++    case FailState::FILE_ACCESS_DENIED:
++      file_error = NSFileWriteNoPermissionError;
++      break;
++    case FailState::FILE_NO_SPACE:
++      file_error = NSFileWriteOutOfSpaceError;
++      break;
++    case FailState::FILE_NAME_TOO_LONG:
++      file_error = NSFileWriteInvalidFileNameError;
++      break;
++    case FailState::FILE_FAILED:
++    case FailState::FILE_TOO_LARGE:
++    case FailState::FILE_TRANSIENT_ERROR:
++    case FailState::FILE_TOO_SHORT:
++    case FailState::FILE_HASH_MISMATCH:
++    case FailState::FILE_SAME_AS_SOURCE:
++      file_error = NSFileWriteUnknownError;
++      break;
++    // Chromium's own checks have no Safari wording.
++    case FailState::CANNOT_DOWNLOAD:
++    case FailState::FILE_VIRUS_INFECTED:
++    case FailState::FILE_BLOCKED:
++    case FailState::FILE_SECURITY_CHECK_FAILED:
++    case FailState::LOCAL_DOWNLOAD_BLOCKED:
++      return base::SysUTF16ToNSString(
++          OfflineItemUtils::GetFailStateMessage(state));
++  }
++  if (url_error) {
++    return [[NSBundle bundleWithIdentifier:@"com.apple.CFNetwork"]
++        localizedStringForKey:[NSString stringWithFormat:@"Err%ld", url_error]
++                        value:nil
++                        table:nil];
++  }
++  return [NSError errorWithDomain:NSCocoaErrorDomain
++                             code:file_error
++                         userInfo:nil]
++      .localizedDescription;
++}
+ }
+ 
+ // Passes AppKit toolbar, tab bar, download, extension, and field actions to
+@@ -274,22 +362,29 @@ constexpr CGFloat kSeparateTabBarHeight
+ }
+ 
+ - (void)downloadsPopover:(id)popover
+-      cancelOrRetryEntry:(GalliumDownloadEntry*)entry {
++               stopEntry:(GalliumDownloadEntry*)entry {
+   if (_toolbar && entry.identifier) {
+-    _toolbar->CancelOrRetryDownload(base::SysNSStringToUTF8(entry.identifier));
++    _toolbar->StopDownload(base::SysNSStringToUTF8(entry.identifier));
+   }
+ }
+ 
+-- (void)downloadsPopoverClearAll:(id)popover {
+-  if (_toolbar) {
+-    _toolbar->ClearDownloads();
++- (void)downloadsPopover:(id)popover
++             resumeEntry:(GalliumDownloadEntry*)entry {
++  if (_toolbar && entry.identifier) {
++    _toolbar->ResumeDownload(base::SysNSStringToUTF8(entry.identifier));
+   }
+ }
+ 
+-- (void)downloadsPopoverShowAll:(id)popover {
+-  if (_toolbar) {
+-    _toolbar->ShowAllDownloads();
++- (void)downloadsPopover:(id)popover
++           removeEntries:(NSArray<GalliumDownloadEntry*>*)entries {
++  if (!_toolbar) {
++    return;
++  }
++  std::vector<std::string> identifiers;
++  for (GalliumDownloadEntry* entry in entries) {
++    identifiers.push_back(base::SysNSStringToUTF8(entry.identifier));
+   }
++  _toolbar->RemoveDownloads(identifiers);
+ }
+ 
+ // GalliumExtensionsPopoverDelegate:
+@@ -1479,64 +1574,103 @@ void AppKitToolbarMac::ManageExtensions(
+ void AppKitToolbarMac::SyncDownloads() {
+   DownloadToolbarUIController* const download_ctrl =
+       DownloadToolbarUIController::From(browser_view_->browser());
+-  if (!download_ctrl || !download_ctrl->GetBubbleController()) {
++  // Removing downloads notifies synchronously; the list is rebuilt once they
++  // are all gone.
++  if (!download_ctrl || !download_ctrl->GetBubbleController() ||
++      removing_downloads_) {
+     return;
+   }
+ 
+-  const DownloadDisplay::ProgressInfo progress =
+-      download_ctrl->GetProgressInfo();
+   download_models_ = download_ctrl->GetBubbleController()->GetMainView();
+-
+-  NSMutableArray<GalliumDownloadEntry*>* entries = [NSMutableArray array];
+-  bool has_active = false;
++  // Safari lists downloads newest first, whatever their state.
++  std::ranges::stable_sort(
++      download_models_, std::ranges::greater(),
++      [](const DownloadUIModel::DownloadUIModelPtr& model) {
++        return model->GetStartTime();
++      });
++
++  NSMutableDictionary<NSString*, NSImage*>* const icons =
++      [NSMutableDictionary dictionary];
++  NSMutableArray<GalliumDownloadEntry*>* const entries = [NSMutableArray array];
+   for (const auto& model : download_models_) {
+-    const std::string id = model->GetContentId().id;
+-    const auto state = model->GetState();
+-    const bool in_progress =
+-        (state == download::DownloadItem::IN_PROGRESS);
+-    if (in_progress) {
+-      cleared_download_ids_.erase(id);
+-      has_active = true;
+-    } else if (cleared_download_ids_.contains(id)) {
+-      continue;
+-    }
+-
+-    GalliumDownloadEntry* entry = [[GalliumDownloadEntry alloc] init];
+-    entry.identifier = base::SysUTF8ToNSString(id);
+-    base::FilePath filename = model->GetFileNameToReportUser();
++    GalliumDownloadEntry* const entry = [[GalliumDownloadEntry alloc] init];
++    entry.identifier = base::SysUTF8ToNSString(model->GetContentId().id);
++    const base::FilePath filename = model->GetFileNameToReportUser();
+     entry.filename = base::SysUTF16ToNSString(filename.LossyDisplayName());
+-    entry.statusText = base::SysUTF16ToNSString(model->GetStatusText());
+-    entry.inProgress = in_progress;
+-    entry.completed = (state == download::DownloadItem::COMPLETE);
+-    entry.failed = (state == download::DownloadItem::INTERRUPTED ||
+-                    state == download::DownloadItem::CANCELLED);
+-    entry.canShowInFinder =
+-        entry.completed || !model->GetFullPath().empty();
+-    const int pct = model->PercentComplete();
+-    entry.progress = (in_progress && pct >= 0) ? (pct / 100.0) : -1.0;
+-
+-    std::string ext = filename.FinalExtension();
+-    if (!ext.empty() && ext[0] == '.') {
+-      ext = ext.substr(1);
+-    }
+-    if (!ext.empty()) {
+-      UTType* utType = [UTType
+-          typeWithFilenameExtension:base::SysUTF8ToNSString(ext)];
+-      if (utType) {
+-        entry.icon = [[NSWorkspace sharedWorkspace] iconForContentType:utType];
+-      }
++    switch (model->GetState()) {
++      case download::DownloadItem::IN_PROGRESS:
++        entry.state = model->IsPaused() ? GalliumDownloadStateStopped
++                                        : GalliumDownloadStateInProgress;
++        break;
++      case download::DownloadItem::COMPLETE:
++        entry.state = GalliumDownloadStateComplete;
++        break;
++      case download::DownloadItem::CANCELLED:
++        entry.state = GalliumDownloadStateStopped;
++        break;
++      case download::DownloadItem::INTERRUPTED:
++        entry.state = model->CanResume() ? GalliumDownloadStateStopped
++                                         : GalliumDownloadStateFailed;
++        break;
++      case download::DownloadItem::MAX_DOWNLOAD_STATE:
++        NOTREACHED();
++    }
++    entry.receivedBytes = model->GetCompletedBytes();
++    entry.totalBytes = model->GetTotalBytes() > 0 ? model->GetTotalBytes() : -1;
++    const download::DownloadItem* const item = model->GetDownloadItem();
++    entry.bytesPerSecond = item ? item->CurrentSpeed() : 0;
++    base::TimeDelta remaining;
++    entry.timeRemaining =
++        model->TimeRemaining(&remaining) ? remaining.InSecondsF() : -1.0;
++    entry.preparing = entry.state == GalliumDownloadStateInProgress &&
++                      entry.receivedBytes == 0;
++    if (model->GetState() == download::DownloadItem::INTERRUPTED) {
++      entry.failureDescription = FailureDescription(model.get());
++    }
++    const base::FilePath path = model->GetTargetFilePath();
++    if (!path.empty()) {
++      entry.fileURL = base::apple::FilePathToNSURL(path);
++    }
++    const GURL url = model->GetURL();
++    if (url.is_valid()) {
++      entry.sourceURL = net::NSURLWithGURL(url);
++    }
++
++    // A finished file shows its own icon; anything else the icon for its
++    // type.
++    const bool complete = entry.state == GalliumDownloadStateComplete;
++    NSString* const icon_key =
++        [NSString stringWithFormat:@"%d:%@", complete,
++                                   base::SysUTF8ToNSString(path.value())];
++    NSImage* icon = download_icons_[icon_key];
++    if (!icon) {
++      NSString* const extension =
++          base::SysUTF8ToNSString(filename.FinalExtension());
++      UTType* const type =
++          extension.length > 1
++              ? [UTType typeWithFilenameExtension:[extension substringFromIndex:1]]
++              : nil;
++      icon = complete && !path.empty()
++                 ? [NSWorkspace.sharedWorkspace
++                       iconForFile:base::SysUTF8ToNSString(path.value())]
++                 : [NSWorkspace.sharedWorkspace
++                       iconForContentType:type ?: UTTypeData];
+     }
++    icons[icon_key] = icon;
++    entry.icon = icon;
+     [entries addObject:entry];
+   }
++  download_icons_ = icons;
+ 
+-  const BOOL show_button =
+-      download_ctrl->IsDisplayVisible() || has_active || entries.count > 0;
+-  toolbar_controller_.downloadsVisible = show_button;
++  // Safari keeps its Downloads button while the list has anything in it.
++  toolbar_controller_.downloadsVisible = entries.count > 0;
++  const DownloadDisplay::ProgressInfo progress =
++      download_ctrl->GetProgressInfo();
+   if (progress.download_count > 0) {
+     toolbar_controller_.downloadsProgress =
+         progress.progress_certain
+             ? std::clamp(progress.progress_percentage / 100.0, 0.0, 1.0)
+-            : 0.05;
++            : 1.0;
+   } else {
+     toolbar_controller_.downloadsProgress = -1.0;
+   }
+@@ -1554,6 +1688,17 @@ DownloadUIModel* AppKitToolbarMac::FindD
+   return nullptr;
+ }
+ 
++void AppKitToolbarMac::RunDownloadCommand(const std::string& identifier,
++                                          DownloadCommands::Command command) {
++  DownloadToolbarUIController* const download_ctrl =
++      DownloadToolbarUIController::From(browser_view_->browser());
++  DownloadUIModel* const model = FindDownloadModel(identifier);
++  if (download_ctrl && download_ctrl->GetBubbleController() && model) {
++    download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
++        model->GetWeakPtr(), command, /*is_main_view=*/true);
++  }
++}
++
+ void AppKitToolbarMac::ToggleDownloads(NSToolbarItem* item,
+                                        NSView* anchor_view) {
+   if (!downloads_popover_) {
+@@ -1561,56 +1706,56 @@ void AppKitToolbarMac::ToggleDownloads(N
+         [[GalliumDownloadsPopover alloc] initWithDelegate:bridge_];
+   }
+   SyncDownloads();
+-  [downloads_popover_ showRelativeToToolbarItem:item fallbackView:anchor_view];
++  [downloads_popover_ toggleRelativeToToolbarItem:item
++                                     fallbackView:anchor_view];
+ }
+ 
+ void AppKitToolbarMac::OpenDownload(const std::string& identifier) {
+-  DownloadToolbarUIController* const download_ctrl =
+-      DownloadToolbarUIController::From(browser_view_->browser());
+-  DownloadUIModel* const model = FindDownloadModel(identifier);
+-  if (download_ctrl && download_ctrl->GetBubbleController() && model) {
+-    download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
+-        model->GetWeakPtr(), DownloadCommands::PLATFORM_OPEN, true);
+-  }
++  RunDownloadCommand(identifier, DownloadCommands::PLATFORM_OPEN);
+ }
+ 
+ void AppKitToolbarMac::ShowDownloadInFinder(const std::string& identifier) {
+-  DownloadToolbarUIController* const download_ctrl =
+-      DownloadToolbarUIController::From(browser_view_->browser());
+-  DownloadUIModel* const model = FindDownloadModel(identifier);
+-  if (download_ctrl && download_ctrl->GetBubbleController() && model) {
+-    download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
+-        model->GetWeakPtr(), DownloadCommands::SHOW_IN_FOLDER, true);
+-  }
++  RunDownloadCommand(identifier, DownloadCommands::SHOW_IN_FOLDER);
+ }
+ 
+-void AppKitToolbarMac::CancelOrRetryDownload(const std::string& identifier) {
+-  DownloadToolbarUIController* const download_ctrl =
+-      DownloadToolbarUIController::From(browser_view_->browser());
++// Safari's stop button leaves a download it can pick up again with reload,
++// which in Chromium is pausing.
++void AppKitToolbarMac::StopDownload(const std::string& identifier) {
++  RunDownloadCommand(identifier, DownloadCommands::PAUSE);
++}
++
++void AppKitToolbarMac::ResumeDownload(const std::string& identifier) {
+   DownloadUIModel* const model = FindDownloadModel(identifier);
+-  if (!download_ctrl || !download_ctrl->GetBubbleController() || !model) {
++  if (!model) {
+     return;
+   }
+-  const auto cmd = (model->GetState() == download::DownloadItem::IN_PROGRESS)
+-                       ? DownloadCommands::CANCEL
+-                       : DownloadCommands::RETRY;
+-  download_ctrl->GetBubbleController()->ProcessDownloadButtonPress(
+-      model->GetWeakPtr(), cmd, true);
+-}
+-
+-void AppKitToolbarMac::ClearDownloads() {
+-  for (const auto& model : download_models_) {
+-    if (model->GetState() != download::DownloadItem::IN_PROGRESS) {
+-      cleared_download_ids_.insert(model->GetContentId().id);
+-    }
++  const bool can_resume =
++      model->IsPaused() ||
++      (model->GetState() == download::DownloadItem::INTERRUPTED &&
++       model->CanResume());
++  RunDownloadCommand(identifier, can_resume ? DownloadCommands::RESUME
++                                            : DownloadCommands::RETRY);
++}
++
++// Clear and "Remove From Downloads List" take finished downloads out of the
++// download history, as they do in Safari; the files stay where they are.
++void AppKitToolbarMac::RemoveDownloads(
++    const std::vector<std::string>& identifiers) {
++  std::vector<DownloadUIModel*> models;
++  for (const std::string& identifier : identifiers) {
++    DownloadUIModel* const model = FindDownloadModel(identifier);
++    if (model && model->GetState() != download::DownloadItem::IN_PROGRESS) {
++      models.push_back(model);
++    }
++  }
++  removing_downloads_ = true;
++  for (DownloadUIModel* model : models) {
++    model->Remove();
+   }
++  removing_downloads_ = false;
+   SyncDownloads();
+ }
+ 
+-void AppKitToolbarMac::ShowAllDownloads() {
+-  chrome::ShowDownloads(browser_view_->browser());
+-}
+-
+ void AppKitToolbarMac::SelectTab(int64_t identifier) {
+   tabs::TabInterface* const tab = GetTab(identifier);
+   if (!tab) {
