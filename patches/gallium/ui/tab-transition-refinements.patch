@@ -1,0 +1,344 @@
+Index: src/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
++++ src/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+@@ -103,7 +103,7 @@ void SetLayerColor(CALayer* layer,
+         [CABasicAnimation animationWithKeyPath:key_path];
+     transition.fromValue = previous_color;
+     transition.toValue = (__bridge id)color;
+-    transition.duration = 0.15;
++    transition.duration = 0.10;
+     transition.timingFunction = [CAMediaTimingFunction
+         functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+     [layer addAnimation:transition forKey:key_path];
+Index: src/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
++++ src/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
+@@ -105,7 +105,7 @@ void SetLayerColor(CALayer* layer,
+         [CABasicAnimation animationWithKeyPath:key_path];
+     transition.fromValue = previous_color;
+     transition.toValue = (__bridge id)color;
+-    transition.duration = 0.15;
++    transition.duration = 0.10;
+     transition.timingFunction = [CAMediaTimingFunction
+         functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+     [layer addAnimation:transition forKey:key_path];
+Index: src/chrome/browser/ui/cocoa/gallium/tab_overview_view.h
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/tab_overview_view.h
++++ src/chrome/browser/ui/cocoa/gallium/tab_overview_view.h
+@@ -55,6 +55,7 @@ NS_ASSUME_NONNULL_BEGIN
+ // acceleration and deceleration.
+ - (void)animateOpenForActiveTabId:(int64_t)identifier;
+ - (void)animateCloseToTabId:(int64_t)identifier
++                 revealPage:(void (^)(void))revealPage
+                  completion:(void (^)(void))completion;
+ - (void)cancelAnimations;
+ 
+Index: src/chrome/browser/ui/cocoa/gallium/tab_overview_view.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/tab_overview_view.mm
++++ src/chrome/browser/ui/cocoa/gallium/tab_overview_view.mm
+@@ -30,13 +30,12 @@ constexpr CGFloat kCloseButtonSize = 19.
+ constexpr CGFloat kOpenSpringMass = 1.0;
+ constexpr CGFloat kOpenSpringStiffness = 345.6;
+ constexpr CGFloat kOpenSpringDamping = 43.2;
+-constexpr CGFloat kCloseSpringMass = 1.0;
+-constexpr CGFloat kCloseSpringStiffness = 396.0;
+-constexpr CGFloat kCloseSpringDamping = 45.6;
++constexpr CFTimeInterval kCloseZoomDuration = 0.32;
++constexpr CFTimeInterval kCloseGridFadeDuration = 0.13;
++constexpr CFTimeInterval kPageHandoffDuration = 0.08;
+ 
+ // Title & reduce-motion fade durations (1.2x faster).
+ constexpr CFTimeInterval kTitleFadeInDuration = 0.133;
+-constexpr CFTimeInterval kTitleFadeOutDuration = 0.092;
+ constexpr CFTimeInterval kReduceMotionFadeDuration = 0.15;
+ 
+ CAMediaTimingFunction* SafariFadeTimingFunction() {
+@@ -124,8 +123,7 @@ void AddBasicAnimation(CALayer* layer,
+ - (NSRect)thumbnailFrameInCard;
+ - (void)prepareForOpenZoomAsFocus:(BOOL)isFocus
+                          duration:(CFTimeInterval)duration;
+-- (void)animateDismissAsTarget:(BOOL)isTarget
+-                      duration:(CFTimeInterval)duration;
++- (CALayer*)makeDismissalThumbnailLayer;
+ - (void)resetAnimationState;
+ 
+ @end
+@@ -303,32 +301,17 @@ void AddBasicAnimation(CALayer* layer,
+   }
+ }
+ 
+-- (void)animateDismissAsTarget:(BOOL)isTarget
+-                      duration:(CFTimeInterval)duration {
+-  [_closeButton setVisible:NO animated:NO];
+-  if (isTarget) {
+-    const CGFloat startRadius = _frameContainer.layer.cornerRadius;
+-    const CGFloat startBorder = _frameContainer.layer.borderWidth;
+-    const float startShadow = self.layer.shadowOpacity;
+-    _frameContainer.layer.cornerRadius = 0.0;
+-    _frameContainer.layer.borderWidth = 0.0;
+-    self.layer.shadowOpacity = 0.0f;
+-    _titleHeaderView.layer.opacity = 0.0f;
+-    AddSpringAnimation(_frameContainer.layer, @"cornerRadius", @(startRadius),
+-                       @0.0, kCloseSpringMass, kCloseSpringStiffness,
+-                       kCloseSpringDamping);
+-    AddBasicAnimation(_frameContainer.layer, @"borderWidth", @(startBorder),
+-                      @0.0, kTitleFadeOutDuration * 1.4,
+-                      SafariFadeTimingFunction());
+-    AddBasicAnimation(self.layer, @"shadowOpacity", @(startShadow), @0.0f,
+-                      kTitleFadeOutDuration * 1.4, SafariFadeTimingFunction());
+-    AddBasicAnimation(_titleHeaderView.layer, @"opacity", @1.0f, @0.0f,
+-                      kTitleFadeOutDuration, SafariFadeTimingFunction());
+-  } else {
+-    self.layer.opacity = 0.0f;
+-    AddBasicAnimation(self.layer, @"opacity", @1.0f, @0.0f,
+-                      MIN(0.167, duration * 0.42), SafariFadeTimingFunction());
+-  }
++- (CALayer*)makeDismissalThumbnailLayer {
++  CALayer* const layer = [CALayer layer];
++  layer.contents = _thumbnailView.layer.contents;
++  layer.contentsGravity = _thumbnailView.layer.contentsGravity;
++  layer.contentsScale = _thumbnailView.layer.contentsScale;
++  layer.backgroundColor = _thumbnailView.layer.backgroundColor;
++  layer.masksToBounds = YES;
++  layer.cornerCurve = kCACornerCurveContinuous;
++  // The title strip meets the preview's square top corners.
++  layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
++  return layer;
+ }
+ 
+ - (void)resetAnimationState {
+@@ -525,6 +508,7 @@ void AddBasicAnimation(CALayer* layer,
+   NSVisualEffectView* __strong _backdrop;
+   NSView* __strong _backdropLift;
+   NSView* __strong _zoomContainer;
++  CALayer* __strong _dismissalThumbnailLayer;
+   NSScrollView* __strong _scrollView;
+   NSView* __strong _documentView;
+   NSTextField* __strong _filterPill;
+@@ -869,9 +853,7 @@ void AddBasicAnimation(CALayer* layer,
+     t = CATransform3DScale(t, s, s, 1.0);
+     return t;
+   }
+-  // Align against the card's thumbnail area (excluding its 28pt title strip)
+-  // so frame 0 of zoom-out and the end frame of zoom-in match the live browser
+-  // viewport 1:1 with zero vertical shift.
++  // Start the opening animation with the thumbnail covering the viewport.
+   const NSRect thumbInContainer =
+       [_zoomContainer convertRect:card.thumbnailFrameInCard fromView:card];
+   const CGFloat cw = MAX(1.0, NSWidth(thumbInContainer));
+@@ -894,8 +876,12 @@ void AddBasicAnimation(CALayer* layer,
+   self.window.ignoresMouseEvents = NO;
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
++  [self.layer removeAnimationForKey:@"opacity"];
++  self.layer.opacity = 1.0f;
+   [_backdrop.layer removeAllAnimations];
+   [_zoomContainer.layer removeAllAnimations];
++  [_dismissalThumbnailLayer removeFromSuperlayer];
++  _dismissalThumbnailLayer = nil;
+   [_newCardView.layer removeAllAnimations];
+   _backdrop.layer.opacity = 1.0f;
+   _zoomContainer.layer.transform = CATransform3DIdentity;
+@@ -944,10 +930,9 @@ void AddBasicAnimation(CALayer* layer,
+   self.window.ignoresMouseEvents = NO;
+   const BOOL wasDismissing = _isDismissing;
+   const BOOL wasPrepared = _preparedForOpenZoom;
+-  CALayer* const pres =
+-      (wasDismissing && _isAnimatingZoom) ? _zoomContainer.layer.presentationLayer : nil;
+-  const CATransform3D interruptedTransform =
+-      pres ? pres.transform : CATransform3DIdentity;
++  CALayer* const dismissal =
++      _dismissalThumbnailLayer.presentationLayer ?: _dismissalThumbnailLayer;
++  const NSRect interruptedFrame = dismissal ? dismissal.frame : NSZeroRect;
+ 
+   if (!wasPrepared) {
+     [self cancelAnimations];
+@@ -989,10 +974,23 @@ void AddBasicAnimation(CALayer* layer,
+     return;
+   }
+ 
+-  const CATransform3D startTransform =
+-      wasDismissing ? interruptedTransform
+-                    : (wasPrepared ? _zoomContainer.layer.transform
+-                                   : [self zoomTransformForCard:focusCard]);
++  CATransform3D startTransform =
++      wasPrepared ? _zoomContainer.layer.transform
++                  : [self zoomTransformForCard:focusCard];
++  if (wasDismissing) {
++    startTransform = CATransform3DIdentity;
++    if (focusCard && !NSIsEmptyRect(interruptedFrame)) {
++      const NSRect thumbnail =
++          [_zoomContainer convertRect:focusCard.thumbnailFrameInCard
++                             fromView:focusCard];
++      const CGFloat scaleX = NSWidth(interruptedFrame) / NSWidth(thumbnail);
++      const CGFloat scaleY = NSHeight(interruptedFrame) / NSHeight(thumbnail);
++      startTransform = CATransform3DMakeAffineTransform(CGAffineTransformMake(
++          scaleX, 0.0, 0.0, scaleY,
++          NSMinX(interruptedFrame) - scaleX * NSMinX(thumbnail),
++          NSMinY(interruptedFrame) - scaleY * NSMinY(thumbnail)));
++    }
++  }
+   _isAnimatingZoom = YES;
+ 
+   [CATransaction begin];
+@@ -1032,6 +1030,7 @@ void AddBasicAnimation(CALayer* layer,
+ }
+ 
+ - (void)animateCloseToTabId:(int64_t)identifier
++                 revealPage:(void (^)(void))revealPage
+                  completion:(void (^)(void))completion {
+   if (_isDismissing) {
+     return;
+@@ -1055,7 +1054,13 @@ void AddBasicAnimation(CALayer* layer,
+   // not have its card laid out yet.
+   [self layoutSubtreeIfNeeded];
+ 
+-  if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++  const NSRect thumbnail = targetCard
++                               ? [_zoomContainer
++                                     convertRect:targetCard.thumbnailFrameInCard
++                                        fromView:targetCard]
++                               : NSZeroRect;
++  if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ||
++      NSIsEmptyRect(thumbnail)) {
+     _isAnimatingZoom = NO;
+     [CATransaction begin];
+     [CATransaction setDisableActions:YES];
+@@ -1085,21 +1090,30 @@ void AddBasicAnimation(CALayer* layer,
+     return;
+   }
+ 
+-  CALayer* const pres =
+-      _isAnimatingZoom ? _zoomContainer.layer.presentationLayer : nil;
+-  const CATransform3D startTransform =
+-      pres ? pres.transform : _zoomContainer.layer.transform;
+-  const CATransform3D targetTransform = [self zoomTransformForCard:targetCard];
++  CALayer* const grid = _zoomContainer.layer;
++  CALayer* const presentedGrid = grid.presentationLayer ?: grid;
++  const CATransform3D gridTransform = presentedGrid.transform;
++  const float gridOpacity = presentedGrid.opacity;
++  const NSRect startFrame = CGRectApplyAffineTransform(
++      thumbnail, CATransform3DGetAffineTransform(gridTransform));
++  const NSRect destination = self.bounds;
++  const NSPoint startCenter = NSMakePoint(NSMidX(startFrame), NSMidY(startFrame));
++  const CGFloat startRadius =
++      kCardCornerRadius * NSWidth(startFrame) / NSWidth(thumbnail);
+   _isAnimatingZoom = YES;
+ 
+-  // The backdrop stays until the card fills the view. Fading it out sooner
+-  // showed the page behind the overview while the cards were still zooming,
+-  // so the page appeared twice.
++  // Expand the selected thumbnail's own viewport. Scaling the grid to cover
++  // the window could oversize the thumbnail when its aspect ratio differed.
++  // The layer fits its image as its bounds change, ending at the page bounds.
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+   _filterPill.hidden = YES;
+-  _zoomContainer.layer.transform = targetTransform;
+-  _newCardView.layer.opacity = 0.0f;
++  [grid removeAnimationForKey:@"transform"];
++  grid.transform = gridTransform;
++  grid.opacity = 0.0f;
++  _dismissalThumbnailLayer = [targetCard makeDismissalThumbnailLayer];
++  _dismissalThumbnailLayer.frame = destination;
++  [self.layer addSublayer:_dismissalThumbnailLayer];
+   [CATransaction commit];
+ 
+   [CATransaction begin];
+@@ -1109,25 +1123,41 @@ void AddBasicAnimation(CALayer* layer,
+     if (!strongSelf || strongSelf->_animationGeneration != gen) {
+       return;
+     }
+-    strongSelf->_isDismissing = NO;
+-    strongSelf->_isAnimatingZoom = NO;
+-    if (finishBlock) {
+-      finishBlock();
+-    }
+-    [strongSelf cancelAnimations];
++    // The cached thumbnail may represent an older page layout. Blend into
++    // the live page only once the preview is at the final viewport size.
++    revealPage();
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    strongSelf.layer.opacity = 0.0f;
++    [CATransaction setCompletionBlock:^{
++      GalliumTabOverviewView* view = weakSelf;
++      if (!view || view->_animationGeneration != gen) {
++        return;
++      }
++      if (finishBlock) {
++        finishBlock();
++      }
++      [view cancelAnimations];
++    }];
++    AddBasicAnimation(strongSelf.layer, @"opacity", @1.0f, @0.0f,
++                      kPageHandoffDuration, SafariFadeTimingFunction());
++    [CATransaction commit];
+   }];
+ 
+-  const CFTimeInterval zoomDuration = AddSpringAnimation(
+-      _zoomContainer.layer, @"transform",
+-      [NSValue valueWithCATransform3D:startTransform],
+-      [NSValue valueWithCATransform3D:targetTransform], kCloseSpringMass,
+-      kCloseSpringStiffness, kCloseSpringDamping);
+-  AddBasicAnimation(_newCardView.layer, @"opacity", @1.0f, @0.0f,
+-                    MIN(0.20, zoomDuration * 0.42), SafariFadeTimingFunction());
+-
+-  for (GalliumTabOverviewCardView* card in _cardsById.allValues) {
+-    [card animateDismissAsTarget:(card == targetCard) duration:zoomDuration];
+-  }
++  CAMediaTimingFunction* const timing =
++      [CAMediaTimingFunction functionWithControlPoints:0.22f :0.60f :0.24f :1.0f];
++  AddBasicAnimation(_dismissalThumbnailLayer, @"bounds.size",
++                    [NSValue valueWithSize:startFrame.size],
++                    [NSValue valueWithSize:destination.size], kCloseZoomDuration,
++                    timing);
++  AddBasicAnimation(
++      _dismissalThumbnailLayer, @"position", [NSValue valueWithPoint:startCenter],
++      [NSValue valueWithPoint:_dismissalThumbnailLayer.position],
++      kCloseZoomDuration, timing);
++  AddBasicAnimation(_dismissalThumbnailLayer, @"cornerRadius", @(startRadius),
++                    @0.0, kCloseZoomDuration, timing);
++  AddBasicAnimation(grid, @"opacity", @(gridOpacity), @0.0f,
++                    kCloseGridFadeDuration, SafariFadeTimingFunction());
+   [CATransaction commit];
+ }
+ 
+Index: src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+===================================================================
+--- src.orig/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
++++ src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+@@ -1156,6 +1156,7 @@ void AppKitToolbarMac::ToggleTabOverview
+       const int64_t active_tab_id =
+           active_tab ? active_tab->GetHandle().raw_value() : 0;
+       if (overview_view_) {
++        SetPageHiddenForTabOverview(true);
+         [overview_view_ animateOpenForActiveTabId:active_tab_id];
+       }
+       return;
+@@ -1268,6 +1269,11 @@ void AppKitToolbarMac::DismissTabOvervie
+   overview_thumbnail_subs_.clear();
+   base::WeakPtr<AppKitToolbarMac> weak_this = weak_ptr_factory_.GetWeakPtr();
+   [overview_view_ animateCloseToTabId:target_tab_id
++                           revealPage:^{
++                             if (weak_this) {
++                               weak_this->SetPageHiddenForTabOverview(false);
++                             }
++                           }
+                            completion:^{
+                              if (weak_this) {
+                                weak_this->FinishDismissTabOverview(
+@@ -2993,7 +2999,8 @@ void AppKitToolbarMac::RequestOverviewTh
+   if (auto* helper = ThumbnailTabHelper::From(tab)) {
+     if (auto thumbnail = helper->thumbnail()) {
+       auto sub = thumbnail->Subscribe();
+-      sub->SetSizeHint(gfx::Size(560, 360));
++      // The grid crops at display time. Keep the full preview available when
++      // the selected card expands to the page viewport.
+       sub->SetUncompressedImageCallback(base::BindRepeating(
+           &AppKitToolbarMac::OnOverviewThumbnailAvailable,
+           weak_ptr_factory_.GetWeakPtr(), tab_id));

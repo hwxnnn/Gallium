@@ -1,0 +1,194 @@
+Index: src/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
++++ src/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+@@ -72,17 +72,9 @@ bool IsNeutral(NSColor* srgb) {
+   return max_component - min_component < 0.06;
+ }
+ 
+-bool IsDark(NSColor* color) {
+-  NSColor* const srgb = SRGBColor(color);
+-  const CGFloat luminance = 0.2126 * srgb.redComponent +
+-                            0.7152 * srgb.greenComponent +
+-                            0.0722 * srgb.blueComponent;
+-  return luminance < 0.5;
+-}
+-
+ NSColor* Tint(NSColor* color, CGFloat alpha) {
+   NSColor* const srgb = SRGBColor(color);
+-  const CGFloat tint = IsDark(srgb) ? 1.0 : 0.0;
++  const CGFloat tint = GalliumTabBarColorIsDark(srgb) ? 1.0 : 0.0;
+   const auto blend = [&](CGFloat c) { return c + (tint - c) * alpha; };
+   return [NSColor colorWithSRGBRed:blend(srgb.redComponent)
+                              green:blend(srgb.greenComponent)
+@@ -142,8 +134,8 @@ NSColor* GetPressedTabColor(NSColor* too
+ }
+ 
+ NSColor* GetActiveTabColor(NSColor* toolbar_color) {
+-  return IsDark(toolbar_color) ? Tint(toolbar_color, 0.20)
+-                               : Tint(toolbar_color, 0.008);
++  return Tint(toolbar_color,
++              GalliumTabBarColorIsDark(toolbar_color) ? 0.20 : 0.008);
+ }
+ 
+ NSColor* GetActiveTabEdgeColor(NSColor* toolbar_color) {
+@@ -494,9 +486,9 @@ API_AVAILABLE(macos(26.0))
+           NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+         ]] == NSAppearanceNameDarkAqua;
+     // Tinted tabs use the same light/dark decision as their pill and track.
+-    // A saturated blue can have a light window appearance and a dark tab bar.
+     const bool light_text =
+-        self->_incognito || (IsNeutral(srgb) ? dark_appearance : IsDark(srgb));
++        self->_incognito ||
++        (IsNeutral(srgb) ? dark_appearance : GalliumTabBarColorIsDark(srgb));
+     const CGFloat alpha = self->_windowActive
+                               ? (self->_active ? (light_text ? 0.94 : 0.90)
+                                                : (light_text ? 0.78 : 0.74))
+@@ -991,7 +983,8 @@ API_AVAILABLE(macos(26.0))
+       self.effectiveAppearance
+           ?: [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+   [app performAsCurrentDrawingAppearance:^{
+-    samePolarity = IsDark(self->_toolbarColor) == IsDark(next);
++    samePolarity = GalliumTabBarColorIsDark(self->_toolbarColor) ==
++                   GalliumTabBarColorIsDark(next);
+   }];
+   const bool animate = self.window && !ReducesMotion() && samePolarity;
+   _toolbarColor = [next copy];
+@@ -1045,7 +1038,7 @@ API_AVAILABLE(macos(26.0))
+         NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+     NSColor* const srgb = SRGBColor(self->_toolbarColor);
+     palette.neutral = IsNeutral(srgb);
+-    palette.dark = self->_incognito || IsDark(srgb);
++    palette.dark = self->_incognito || GalliumTabBarColorIsDark(srgb);
+ 
+     if (self->_incognito) {
+       // Measured from Safari's `InactivePrivateTabColor` /
+Index: src/chrome/browser/ui/cocoa/gallium/tab_bar_view.h
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/tab_bar_view.h
++++ src/chrome/browser/ui/cocoa/gallium/tab_bar_view.h
+@@ -9,6 +9,9 @@
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
++// Chooses light foregrounds for dark tab bar and toolbar tints.
++BOOL GalliumTabBarColorIsDark(NSColor* _Nullable color);
++
+ @class GalliumTabBarView;
+ 
+ // What the tab bar shows for one tab. Change the properties, then call
+Index: src/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
++++ src/chrome/browser/ui/cocoa/gallium/tab_bar_view.mm
+@@ -70,19 +70,11 @@ NSColor* SRGBColor(NSColor* color) {
+              ?: NSColor.whiteColor;
+ }
+ 
+-bool IsDark(NSColor* color) {
+-  NSColor* const srgb = SRGBColor(color);
+-  const CGFloat luminance = 0.2126 * srgb.redComponent +
+-                            0.7152 * srgb.greenComponent +
+-                            0.0722 * srgb.blueComponent;
+-  return luminance < 0.5;
+-}
+-
+ // Blends color towards black in light themes and towards white in dark
+ // themes. Safari's tab bar tints use the same alpha in both appearances.
+ NSColor* Tint(NSColor* color, CGFloat alpha) {
+   NSColor* const srgb = SRGBColor(color);
+-  const CGFloat tint = IsDark(srgb) ? 1 : 0;
++  const CGFloat tint = GalliumTabBarColorIsDark(srgb) ? 1 : 0;
+   const auto blend = [&](CGFloat component) {
+     return component + (tint - component) * alpha;
+   };
+@@ -146,8 +138,8 @@ NSColor* GetPressedTabColor(NSColor* too
+ NSColor* GetActiveTabColor(NSColor* toolbar_color) {
+   // In light themes the active tab matches the toolbar. In dark themes it's
+   // lifted above the tab bar instead.
+-  return IsDark(toolbar_color) ? Tint(toolbar_color, 0.2)
+-                               : Tint(toolbar_color, 0.008);
++  return Tint(toolbar_color,
++              GalliumTabBarColorIsDark(toolbar_color) ? 0.2 : 0.008);
+ }
+ 
+ NSColor* GetActiveTabEdgeColor(NSColor* toolbar_color) {
+@@ -212,6 +204,14 @@ void FadeIn(NSView* view, NSTimeInterval
+ 
+ }  // namespace
+ 
++BOOL GalliumTabBarColorIsDark(NSColor* color) {
++  NSColor* const srgb = SRGBColor(color);
++  const CGFloat luminance = 0.2126 * srgb.redComponent +
++                            0.7152 * srgb.greenComponent +
++                            0.0722 * srgb.blueComponent;
++  return luminance < 0.5;
++}
++
+ @implementation GalliumTabBarItem
+ 
+ @synthesize identifier = _identifier;
+@@ -397,10 +397,10 @@ void FadeIn(NSView* view, NSTimeInterval
+   if (!dark && _toolbarColor) {
+     if (baseAppearance) {
+       [baseAppearance performAsCurrentDrawingAppearance:^{
+-        dark = IsDark(_toolbarColor);
++        dark = GalliumTabBarColorIsDark(_toolbarColor);
+       }];
+     } else {
+-      dark = IsDark(_toolbarColor);
++      dark = GalliumTabBarColorIsDark(_toolbarColor);
+     }
+   }
+   self.appearance = [NSAppearance
+@@ -1130,7 +1130,7 @@ API_AVAILABLE(macos(26.0))
+     const CGFloat min_c =
+         std::min({srgb.redComponent, srgb.greenComponent, srgb.blueComponent});
+     palette.neutral = (max_c - min_c) < 0.06;
+-    palette.dark = self->_incognito || IsDark(srgb);
++    palette.dark = self->_incognito || GalliumTabBarColorIsDark(srgb);
+ 
+     if (self->_incognito) {
+       palette.capsuleBg =
+@@ -1193,7 +1193,8 @@ API_AVAILABLE(macos(26.0))
+       self.effectiveAppearance
+           ?: [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+   [appearance performAsCurrentDrawingAppearance:^{
+-    samePolarity = IsDark(self->_toolbarColor) == IsDark(toolbarColor);
++    samePolarity = GalliumTabBarColorIsDark(self->_toolbarColor) ==
++                   GalliumTabBarColorIsDark(toolbarColor);
+   }];
+   const bool animate = self.window && !reduce_motion && samePolarity;
+   _toolbarColor = [toolbarColor copy];
+Index: src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+===================================================================
+--- src.orig/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
++++ src/chrome/browser/ui/views/gallium/appkit_toolbar_mac.mm
+@@ -89,7 +89,6 @@
+ #include "ui/base/accelerators/accelerator.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/color/color_provider.h"
+-#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/cubic_bezier.h"
+ #include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/image/image.h"
+@@ -893,8 +892,8 @@ tabs::TabInterface* AppKitToolbarMac::Ge
+ 
+ void AppKitToolbarMac::SetToolbarColor(SkColor color) {
+   NSColor* const ns_color = skia::SkColorToSRGBNSColor(color);
+-  // Like Safari, a page whose color is darker or lighter than the browser's
+-  // appearance turns the toolbar's labels and controls light or dark to suit.
++  // AppKit draws native toolbar glyphs using the window appearance. Use the
++  // same tint classification as tab titles so the foregrounds agree.
+   if (window_ && !incognito_) {
+     NSAppearance* const base_appearance =
+         saved_window_appearance_ ?: NSApp.effectiveAppearance;
+@@ -902,7 +901,7 @@ void AppKitToolbarMac::SetToolbarColor(S
+         [base_appearance bestMatchFromAppearancesWithNames:@[
+           NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+         ]] == NSAppearanceNameDarkAqua;
+-    const bool color_dark = color_utils::IsDark(color);
++    const bool color_dark = GalliumTabBarColorIsDark(ns_color);
+     NSAppearance* const appearance =
+         color_dark == base_dark
+             ? saved_window_appearance_

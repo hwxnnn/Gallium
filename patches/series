@@ -406,3 +406,6 @@ gallium/ui/safari-main-menu.patch
 gallium/ui/safari-parity-fixes.patch
 gallium/ui/safari-motion-fixes.patch
 gallium/ui/safari-downloads.patch
+gallium/ui/tab-title-contrast.patch
+gallium/ui/tab-transition-refinements.patch
+gallium/ui/toolbar-button-contrast.patch

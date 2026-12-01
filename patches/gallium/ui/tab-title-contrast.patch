@@ -1,0 +1,91 @@
+Index: src/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
++++ src/chrome/browser/ui/cocoa/gallium/separate_tab_bar_view.mm
+@@ -63,6 +63,15 @@ NSColor* SRGBColor(NSColor* color) {
+              ?: NSColor.whiteColor;
+ }
+ 
++// The tab bar uses its native appearance for neutral colors.
++bool IsNeutral(NSColor* srgb) {
++  const CGFloat max_component =
++      std::max({srgb.redComponent, srgb.greenComponent, srgb.blueComponent});
++  const CGFloat min_component =
++      std::min({srgb.redComponent, srgb.greenComponent, srgb.blueComponent});
++  return max_component - min_component < 0.06;
++}
++
+ bool IsDark(NSColor* color) {
+   NSColor* const srgb = SRGBColor(color);
+   const CGFloat luminance = 0.2126 * srgb.redComponent +
+@@ -141,29 +150,6 @@ NSColor* GetActiveTabEdgeColor(NSColor*
+   return Tint(GetCapsuleColor(toolbar_color), 0.07);
+ }
+ 
+-NSColor* GetTitleColor(BOOL active) {
+-  if (active) {
+-    return [NSColor
+-        colorWithName:nil
+-        dynamicProvider:^NSColor*(NSAppearance* appearance) {
+-          const bool dark = [appearance bestMatchFromAppearancesWithNames:@[
+-            NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+-          ]] == NSAppearanceNameDarkAqua;
+-          return dark ? [NSColor colorWithWhite:1.0 alpha:0.94]
+-                      : [NSColor colorWithWhite:0.0 alpha:0.90];
+-        }];
+-  }
+-  return [NSColor
+-      colorWithName:nil
+-      dynamicProvider:^NSColor*(NSAppearance* appearance) {
+-        const bool dark = [appearance bestMatchFromAppearancesWithNames:@[
+-          NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+-        ]] == NSAppearanceNameDarkAqua;
+-        return dark ? [NSColor colorWithWhite:1.0 alpha:0.78]
+-                    : [NSColor colorWithWhite:0.0 alpha:0.74];
+-      }];
+-}
+-
+ // Returns the pill frame for `slot` inside `container`. Inset by `kTabPillInset`
+ // (2pt) on top/bottom and at the container's leading/trailing edges so the
+ // 14pt-radius pill sits concentric inside the 16pt-radius container, while
+@@ -502,12 +488,21 @@ API_AVAILABLE(macos(26.0))
+       self.effectiveAppearance
+           ?: [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+   [app performAsCurrentDrawingAppearance:^{
+-    NSColor* titleColor = GetTitleColor(self->_active);
+-    if (!self->_windowActive) {
+-      titleColor = [titleColor colorWithAlphaComponent:
+-                                   self->_active ? 0.62 : 0.48];
+-    }
+-    self->_titleField.textColor = titleColor;
++    NSColor* const srgb = SRGBColor(self->_toolbarColor);
++    const bool dark_appearance =
++        [app bestMatchFromAppearancesWithNames:@[
++          NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++        ]] == NSAppearanceNameDarkAqua;
++    // Tinted tabs use the same light/dark decision as their pill and track.
++    // A saturated blue can have a light window appearance and a dark tab bar.
++    const bool light_text =
++        self->_incognito || (IsNeutral(srgb) ? dark_appearance : IsDark(srgb));
++    const CGFloat alpha = self->_windowActive
++                              ? (self->_active ? (light_text ? 0.94 : 0.90)
++                                               : (light_text ? 0.78 : 0.74))
++                              : (self->_active ? 0.62 : 0.48);
++    self->_titleField.textColor =
++        [NSColor colorWithWhite:light_text ? 1.0 : 0.0 alpha:alpha];
+     self->_faviconView.contentTintColor =
+         self->_item.favicon ? nil : NSColor.secondaryLabelColor;
+     self->_audioButton.contentTintColor =
+@@ -1049,11 +1044,7 @@ API_AVAILABLE(macos(26.0))
+     palette.reduce_transparency =
+         NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+     NSColor* const srgb = SRGBColor(self->_toolbarColor);
+-    const CGFloat max_c =
+-        std::max({srgb.redComponent, srgb.greenComponent, srgb.blueComponent});
+-    const CGFloat min_c =
+-        std::min({srgb.redComponent, srgb.greenComponent, srgb.blueComponent});
+-    palette.neutral = (max_c - min_c) < 0.06;
++    palette.neutral = IsNeutral(srgb);
+     palette.dark = self->_incognito || IsDark(srgb);
+ 
+     if (self->_incognito) {
